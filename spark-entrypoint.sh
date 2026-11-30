@@ -19,9 +19,9 @@ Spark Connect Server cannot start without required Lakehouse and Hermes plugins:
   - Socket.IO client libraries (socket.io-client, engine.io-client, json)
 
 HOW TO FIX:
-  1. Build or copy Hermes plugins from your local spark-cluster repository:
+  1. Build or copy Hermes plugins from your local spark-cluster repository (Java 17):
        cd ../spark-cluster
-       make jars
+       scripts/build-jars.sh build/jars -Dmaven.compiler.release=17
        cp build/jars/*.jar ../docker-utils/spark-jars/
 
   2. Download Socket.IO dependencies (from spark-jars directory):
@@ -50,6 +50,9 @@ if ! ls /opt/spark/jars/*delta* >/dev/null 2>&1; then
 fi
 if ! ls /opt/spark/jars/*catalog-register* >/dev/null 2>&1; then
   MISSING_CORE="${MISSING_CORE} CatalogRegister"
+fi
+if ! ls /opt/spark/jars/hermes-datalake*.jar >/dev/null 2>&1; then
+  MISSING_CORE="${MISSING_CORE} HermesDatalake"
 fi
 
 if [ -n "${MISSING_CORE}" ]; then
