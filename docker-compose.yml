@@ -17,6 +17,7 @@ services:
       - "8080:8080"
     environment:
       KC_HTTP_ENABLED: "true"
+      KC_HTTP_RELATIVE_PATH: "/keycloak"
       KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
       # Tuned for local dev under 512m limit: Heap 256MB max, Metaspace 160MB max, Thread stack 512KB
@@ -139,6 +140,38 @@ services:
     command: start --all --config=${NGROK_CONFIG:-/var/lib/ngrok/ngrok.yml}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    logging: *default-logging
+
+  openobserve:
+    image: public.ecr.aws/zinclabs/openobserve:latest
+    container_name: local-openobserve
+    ports:
+      - "5080:5080"
+    mem_limit: 512m
+    environment:
+      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL}
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD}
+      ZO_DATA_DIR: /data
+      ZO_TELEMETRY: "false"
+    volumes:
+      - ./openobserve-data:/data
+    logging: *default-logging
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: local-otel-collector
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    mem_limit: 256m
+    environment:
+      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL}
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD}
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    depends_on:
+      - openobserve
     logging: *default-logging
 
   chromadb:

@@ -7,6 +7,7 @@ keycloak-data
 mysql-data
 mongodb-data
 mssql-data
+openobserve-data
 .env
 .env.local
 ngrok-data/auth-config.yml

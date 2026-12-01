@@ -14,6 +14,7 @@ This stack provides all local backing services required for development and test
   - [1. Core Services (Default)](#1-core-services-default)
   - [2. Optional Services (ChromaDB)](#2-optional-services-chromadb)
   - [3. Local Catalog Connectors](#3-local-catalog-connectors)
+  - [4. Observability (OpenObserve + OTel Collector)](#4-observability-openobserve--otel-collector)
 - [Service Image Updater (`hermes-service-updater.sh`)](#service-image-updater-hermes-service-updatersh)
 - [Services Matrix](#services-matrix)
 - [Service Details](#service-details)
@@ -24,6 +25,7 @@ This stack provides all local backing services required for development and test
     - [Private Docker Registry](#private-docker-registry)
     - [PostgreSQL with pgvector](#postgresql-with-pgvector)
     - [ngrok Tunnel (Ollama LLM)](#ngrok-tunnel-ollama-llm)
+    - [OpenObserve + OpenTelemetry Collector](#openobserve--opentelemetry-collector)
   - [Optional Services](#optional-services)
     - [ChromaDB (Vector Database)](#chromadb-vector-database)
   - [Catalog Connectors](#catalog-connectors)
@@ -62,8 +64,8 @@ This stack provides all local backing services required for development and test
 │ • Redis (Port 6379)          ││ • ChromaDB (Port 8000)   ││ • MSSQL (Port 1433)          │
 │ • Postgres+pgvector (5432)   ││   (Profile: "optional")  ││ • Presto (Port 8089)         │
 │ • Local Registry (Port 5001) ││                          ││ • Trino (Port 8082)          │
-│                              ││                          ││ • Sybase (Port 5002)         │
-│                              ││                          ││ • SQLite (In-Memory / Port 0)│
+│ • OpenObserve (Port 5080)    ││                          ││ • Sybase (Port 5002)         │
+│ • OTel Collector (4317/4318) ││                          ││ • SQLite (In-Memory / Port 0)│
 └──────────────────────────────┘└──────────────────────────┘└──────────────────────────────┘
 ```
 
@@ -74,7 +76,7 @@ This stack provides all local backing services required for development and test
 1. **Docker Desktop** (Engine 20.10+ and Docker Compose V2 plugin).
 2. **Apple Silicon (M1/M2/M3/M4) or Intel Mac / Linux** with at least 8 GB RAM allocated to Docker.
 3. **Ollama** installed on the host machine running at `localhost:11434` (if testing local LLMs via ngrok).
-4. Free local ports: `8080`, `15002`, `4040`, `6379`, `5001`, `5432`, `4041` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000` when connectors/ChromaDB are started).
+4. Free local ports: `8080`, `15002`, `4040`, `6379`, `5001`, `5432`, `4041`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000` when connectors/ChromaDB are started).
 
 ---
 
@@ -104,7 +106,7 @@ Verify required jars exist in `spark-jars/` (see [`spark-jars/README.md`](spark-
 
 ### 1. Core Services (Default)
 
-Starts all core services needed for day-to-day Hermes development (**Keycloak, Spark Connect, Redis, Registry, Postgres with pgvector, and ngrok**):
+Starts all core services needed for day-to-day Hermes development (**Keycloak, Spark Connect, Redis, Registry, Postgres with pgvector, ngrok, OpenObserve, and the OpenTelemetry Collector**):
 
 ```bash
 # Start all core services in background
@@ -169,6 +171,40 @@ docker compose stop mysql
 
 ---
 
+### 4. Observability (OpenObserve + OTel Collector)
+
+OpenObserve stores traces, logs, and metrics. The collector receives OTLP from processes on the host and forwards them to OpenObserve.
+
+```bash
+# Start only the observability pair
+docker compose up -d openobserve otel-collector
+
+# UI: http://localhost:5080
+# Login: ZO_ROOT_USER_EMAIL / ZO_ROOT_USER_PASSWORD from .env
+# (defaults: root@example.com / Complexpass#123)
+
+docker compose ps openobserve otel-collector
+docker compose logs -f otel-collector
+```
+
+Point local Hermes CMS, Python/FastAPI, and Java services at the collector on the host:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_SERVICE_NAME=hermes-cms
+```
+
+| Signal | Host endpoint | In-container endpoint |
+|---|---|---|
+| OTLP HTTP | `http://localhost:4318` | `http://otel-collector:4318` |
+| OTLP gRPC | `localhost:4317` | `otel-collector:4317` |
+| OpenObserve UI / API | `http://localhost:5080` | `http://openobserve:5080` |
+
+The collector exports to `http://openobserve:5080/api/default` with HTTP Basic auth (`ZO_ROOT_USER_EMAIL`:`ZO_ROOT_USER_PASSWORD`). Config: `otel-collector/config.yaml`. Data dir: `./openobserve-data` (gitignored).
+
+---
+
 ## Service Image Updater (`hermes-service-updater.sh`)
 
 Use `./hermes-service-updater.sh` for an interactive, menu-driven workflow to rebuild, update, and clean local **OpenMetadata** and **Keycloak** images on Apple Silicon (`linux/arm64`) without manually editing version numbers:
@@ -196,6 +232,8 @@ Use `./hermes-service-updater.sh` for an interactive, menu-driven workflow to re
 | **registry** | `local-docker-registry` | *(default)* | `registry:2` | `5001` | `5000` | `./registry-data` | Local private Docker V2 image registry |
 | **pgvector** | `local-postgres-vector` | *(default)* | `pgvector/pgvector:pg16` | `5432` | `5432` | `./postgres-data`, `./init-scripts/postgres` | PostgreSQL 16 + pgvector + pg_stat_statements |
 | **ngrok** | `local-ngrok-tunnel` | *(default)* | `ngrok/ngrok:latest` | `4041` | `4040` | `./ngrok-data` | Tunnels host Ollama (:11434) to public URL |
+| **openobserve** | `local-openobserve` | *(default)* | `public.ecr.aws/zinclabs/openobserve:latest` | `5080` | `5080` | `./openobserve-data` | Traces, logs, and metrics UI (ARM64) |
+| **otel-collector** | `local-otel-collector` | *(default)* | `otel/opentelemetry-collector-contrib:latest` | `4317`, `4318` | `4317`, `4318` | `./otel-collector/config.yaml` | OTLP receiver → OpenObserve |
 | **chromadb** | `local-chromadb-vectordb` | `optional` | `chromadb/chroma:1.5.3` | `8000` | `8000` | `./chromadb-data` | Local Vector Database for RAG & Embeddings |
 | **mysql** | `local-mysql-connector` | `connectors` | `mysql:8.0` | `3307` | `3306` | `./mysql-data` | MySQL 8.0 Catalog Connector |
 | **mongodb** | `local-mongodb-connector` | `connectors` | `mongo:7.0` | `27017` | `27017` | `./mongodb-data` | MongoDB 7.0 Document Store Connector |
@@ -287,6 +325,15 @@ Use `./hermes-service-updater.sh` for an interactive, menu-driven workflow to re
 - **Configuration:** Declarative endpoints configured in `./ngrok-data/ngrok.yml` (for custom/reserved domains, copy to `./ngrok-data/ngrok.local.yml` and set `NGROK_CONFIG` in `.env`).
 - **Traffic Policy:** Rewrites incoming HTTP `Host` header to `localhost:11434` inside `ngrok.yml` (replaces deprecated `--host-header=rewrite`) to prevent Ollama from rejecting requests with `403 Forbidden` / `Invalid Host Header`.
 - `extra_hosts: ["host.docker.internal:host-gateway"]`: Ensures container can reliably resolve host machine networking across Docker Desktop releases.
+
+#### OpenObserve + OpenTelemetry Collector
+- **UI:** [http://localhost:5080](http://localhost:5080)
+- **Login:** `ZO_ROOT_USER_EMAIL` / `ZO_ROOT_USER_PASSWORD` in `.env` (example: `root@example.com` / `Complexpass#123`)
+- **OTLP from the host:** `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` (HTTP) or `http://localhost:4317` (gRPC)
+- **Purpose:** Local traces, logs, and metrics for Hermes CMS and other microservices. `ZO_TELEMETRY=false` disables OpenObserve's own phone-home telemetry. `ZO_DATA_DIR=/data`.
+- **Pipeline:** apps → collector (`4317` gRPC / `4318` HTTP) → `http://openobserve:5080/api/default` (Basic auth). Collector `depends_on` OpenObserve; OTLP export retries if OpenObserve is still booting.
+- **Data Persistence:** `./openobserve-data`
+- **Memory:** OpenObserve `512m`, collector `256m`.
 
 ---
 
@@ -383,6 +430,7 @@ docker-utils/
 ├── registry-data/      # Docker image blobs and manifests
 ├── postgres-data/      # PostgreSQL system catalogs and vector tables
 ├── ngrok-data/         # ngrok logs and session configs
+├── openobserve-data/   # OpenObserve traces, logs, and metrics
 ├── chromadb-data/      # ChromaDB collections and vector indices
 ├── mysql-data/         # MySQL InnoDB tablespaces
 ├── mongodb-data/       # MongoDB WiredTiger storage engine data
