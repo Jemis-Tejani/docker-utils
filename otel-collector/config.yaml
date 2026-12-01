@@ -1,0 +1,57 @@
+# Local OTel Collector → OpenObserve.
+# Same OTLP ingest and otlphttp/openobserve export as
+# one-click-application/monitoring/otel-collector-manifest.yaml,
+# without the Kubernetes receivers (kubeletstats, k8s_cluster, hostmetrics, filelog).
+# Basic auth uses ZO_ROOT_USER_EMAIL:ZO_ROOT_USER_PASSWORD (basic_auth encodes them).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 200
+    spike_limit_mib: 40
+  batch:
+    send_batch_size: 1024
+    timeout: 1s
+
+exporters:
+  otlp_http/openobserve:
+    endpoint: http://openobserve:5080/api/default
+    auth:
+      authenticator: basic_auth/openobserve
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  basic_auth/openobserve:
+    client_auth:
+      username: ${env:ZO_ROOT_USER_EMAIL}
+      password: ${env:ZO_ROOT_USER_PASSWORD}
+
+service:
+  extensions: [health_check, basic_auth/openobserve]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/openobserve]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/openobserve]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/openobserve]
