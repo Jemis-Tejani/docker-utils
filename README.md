@@ -16,6 +16,8 @@ This stack provides all local backing services required for development and test
   - [3. Local Catalog Connectors](#3-local-catalog-connectors)
   - [4. Observability (OpenObserve + OTel Collector)](#4-observability-openobserve--otel-collector)
 - [Service Image Updater (`hermes-service-updater.sh`)](#service-image-updater-hermes-service-updatersh)
+- [Keycloak Local Setup (`keycloak-setup.sh`)](#keycloak-local-setup-keycloak-setupsh)
+- [Local MLflow Server (`mlflow.sh`)](#local-mlflow-server-mlflowsh)
 - [Services Matrix](#services-matrix)
 - [Service Details](#service-details)
   - [Core Services](#core-services)
@@ -219,6 +221,34 @@ Use `./hermes-service-updater.sh` for an interactive, menu-driven workflow to re
 - **Zero Hardcoded Versions:** Reads target image tags directly from `../hermes-openmetadata/docker/hermes/docker-compose.yml` and `./docker-compose.yml`.
 - **Automatic Storage Cleanup:** Removes older image versions, dangling `<none>` layers, and Docker build cache after updates.
 - **Data Safe:** Never removes Docker volumes or `./keycloak-data`.
+
+---
+
+## Keycloak Local Setup (`keycloak-setup.sh`)
+
+Run `./keycloak-setup.sh` after `local-keycloak-sso` is up to bootstrap or sync the local Keycloak realm, roles, OIDC clients, protocol mappers, `nexaris` login theme, and Strapi user storage provider via REST APIs:
+
+```bash
+./keycloak-setup.sh
+```
+
+- **Auto-Detection:** Probes ports `8090` and `8080` (`/` and `/keycloak` prefixes) and authenticates against the `master` realm.
+- **Idempotent Sync:** Creates or updates realm `default_gmail_5`, service/frontend clients (including `service-sql-gateway`, `service-opa-bundle`, `service-mlflow`, `cms-service`, `cms-mlflow-service`), audience/`Is Admin Mapper`/`mlflow-service-email` mappers, and the local `realm roles to groups` mapper on `service-mlflow`.
+- **Overrides (Env Vars):** `REALM_NAME` (`default_gmail_5`), `DOMAIN` (`localhost`), `ADMIN_USER` (`admin`), `ADMIN_PASSWORD` (`admin`), and `STRAPI_BASE_URL` (`http://host.docker.internal:1337`).
+
+---
+
+## Local MLflow Server (`mlflow.sh`)
+
+Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protected by Keycloak OIDC (`mlflow-oidc-auth==7.3.5`):
+
+```bash
+./mlflow.sh
+```
+
+- **Prerequisites:** Uses `../hermes-ai-studio-service/.venv` and requires Keycloak to be reachable at `http://127.0.0.1:8080/keycloak` (`default_gmail_5` realm).
+- **Local Storage & Seeding:** Stores `mlflow.db`, `auth.db`, and `mlruns/` in `../mlflow_data/` and seeds Hermes service accounts into `auth.db` on startup.
+- **Process Management:** Checks port `9005` for conflicts before launch, installs `mlflow-oidc-auth==7.3.5` if missing, and shuts down cleanly on `Ctrl+C`.
 
 ---
 

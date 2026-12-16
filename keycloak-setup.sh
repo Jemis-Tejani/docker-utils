@@ -1,0 +1,605 @@
+#!/bin/bash
+# keycloak-setup-local.sh
+# Set up Keycloak realm, clients, roles, and components locally via curl REST APIs.
+
+set -e
+
+echo "---------- LOCAL KEYCLOAK SCRIPT EXECUTION ----------"
+
+# Configuration variables (can be overridden by environment variables)
+REALM_NAME=${REALM_NAME:-"default_gmail_5"}
+DOMAIN=${DOMAIN:-"localhost"}
+ADMIN_USER=${ADMIN_USER:-"admin"}
+ADMIN_PASSWORD=${ADMIN_PASSWORD:-"admin"}
+STRAPI_BASE_URL=${STRAPI_BASE_URL:-"http://host.docker.internal:1337"}
+
+# Auto-detect Keycloak URL
+KEYCLOAK_URL=""
+for possible_url in "http://localhost:8090/keycloak" "http://localhost:8090" "http://localhost:8080/keycloak" "http://localhost:8080"; do
+  echo "Checking connection to Keycloak at ${possible_url}..."
+  TEST_TOKEN=$(curl -s --fail -X POST "${possible_url}/realms/master/protocol/openid-connect/token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${ADMIN_USER}" \
+    -d "password=${ADMIN_PASSWORD}" \
+    -d "grant_type=password" \
+    -d "client_id=admin-cli" | tr -d '\n\r ' | grep -o '"access_token":"[^"]*' | head -n1 | grep -o '[^"]*$') || true
+
+  if [ -n "$TEST_TOKEN" ]; then
+    KEYCLOAK_URL="${possible_url}"
+    TOKEN="${TEST_TOKEN}"
+    echo "✅ Successfully authenticated with admin credentials at ${KEYCLOAK_URL}!"
+    break
+  fi
+done
+
+if [ -z "$KEYCLOAK_URL" ]; then
+  echo "❌ Error: Could not authenticate with Keycloak on port 8090 or 8080 (tried path prefixes /keycloak and /)."
+  echo "Please check that Keycloak is running and admin credentials are correct (User: $ADMIN_USER)."
+  exit 1
+fi
+
+# REST API Helper Functions
+get_client_uuid() {
+  local cid=$1
+  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients?clientId=${cid}" | \
+    tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+}
+
+get_user_uuid() {
+  local username=$1
+  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users?username=${username}" | \
+    tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+}
+
+get_role_info() {
+  local role_name=$1
+  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles/${role_name}"
+}
+
+get_client_secret() {
+  local client_uuid=$1
+  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/client-secret" | \
+    tr -d '\n\r ' | grep -o '"value":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+}
+
+create_or_update_client() {
+  local client_id=$1
+  local payload=$2
+
+  local client_uuid=$(get_client_uuid "$client_id")
+  if [ -n "$client_uuid" ]; then
+    echo "⚙️ Client '$client_id' already exists. Updating configuration..."
+    curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}" \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "Content-Type: application/json" \
+      -d "$payload" > /dev/null
+  else
+    echo "⚙️ Creating client '$client_id'..."
+    curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients" \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "Content-Type: application/json" \
+      -d "$payload" > /dev/null
+  fi
+}
+
+assign_role_to_service_account() {
+  local client=$1
+  local role_name=$2
+
+  local username="service-account-${client}"
+  local user_uuid=$(get_user_uuid "$username")
+
+  # Retry a couple of times as Keycloak asynchronously creates service accounts
+  if [ -z "$user_uuid" ]; then
+    sleep 1
+    user_uuid=$(get_user_uuid "$username")
+  fi
+
+  if [ -n "$user_uuid" ]; then
+    local role_info=$(get_role_info "$role_name")
+    local role_uuid=$(echo "$role_info" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+
+    if [ -n "$role_uuid" ]; then
+      echo "🔑 Assigning '$role_name' role to service account of client '$client'..."
+      curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/realm" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        -d "[{\"id\":\"${role_uuid}\",\"name\":\"${role_name}\"}]" > /dev/null
+    else
+      echo "⚠️ Could not find role ID for role: $role_name"
+    fi
+  else
+    echo "⚠️ Could not find user UUID for service account username: $username"
+  fi
+}
+
+assign_client_role_to_user() {
+  local target_username=$1
+  local client_id=$2
+  local role_name=$3
+
+  local user_uuid=$(get_user_uuid "$target_username")
+  local client_uuid=$(get_client_uuid "$client_id")
+
+  if [ -n "$user_uuid" ] && [ -n "$client_uuid" ]; then
+    local role_info=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/roles/${role_name}")
+    local role_uuid=$(echo "$role_info" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+
+    if [ -n "$role_uuid" ]; then
+      echo "👑 Assigning client role '$role_name' from client '$client_id' to user '$target_username'..."
+      curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/clients/${client_uuid}" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        -d "[{\"id\":\"${role_uuid}\",\"name\":\"${role_name}\"}]" > /dev/null
+    else
+      echo "⚠️ Could not find role ID for client role: $role_name"
+    fi
+  else
+    echo "⚠️ Could not find user UUID ($target_username) or client UUID ($client_id)"
+  fi
+}
+
+add_protocol_mapper() {
+  local client_id=$1
+  local mapper_name=$2
+  local mapper_type=$3
+  local config_json=$4
+
+  local client_uuid=$(get_client_uuid "$client_id")
+  if [ -z "$client_uuid" ]; then
+    echo "⚠️ Could not find client UUID for: $client_id"
+    return 1
+  fi
+
+  # Check if mapper already exists
+  local existing_mappers=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models")
+  if echo "$existing_mappers" | tr -d '\n\r ' | grep -q "\"name\":\"${mapper_name}\""; then
+    echo "ℹ️ Protocol mapper '$mapper_name' already exists for client '$client_id'"
+    return 0
+  fi
+
+  echo "🔌 Adding protocol mapper '$mapper_name' to '$client_id'..."
+  curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"name\": \"${mapper_name}\",
+      \"protocol\": \"openid-connect\",
+      \"protocolMapper\": \"${mapper_type}\",
+      \"config\": ${config_json}
+    }" > /dev/null
+}
+
+# --- 0.5. Master Realm Admin Console Configuration ---
+echo "⚙️ Configuring master realm security-admin-console origins..."
+CONSOLE_CLIENT_UUID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/master/clients?clientId=security-admin-console" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true)
+if [ -n "$CONSOLE_CLIENT_UUID" ] && [ -n "$DOMAIN" ]; then
+  curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/master/clients/${CONSOLE_CLIENT_UUID}" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{\"redirectUris\":[\"/admin/master/console/*\",\"https://${DOMAIN}/keycloak/admin/master/console/*\"],\"webOrigins\":[\"+\",\"https://${DOMAIN}\"]}" > /dev/null || echo "Failed to update master admin console origins"
+fi
+
+# --- 1. Realm Management & Security Policy ---
+echo "[1/4] Creating or updating Realm '$REALM_NAME'..."
+REALM_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}")
+
+# Realm session/token/security policy:
+#   accessTokenLifespan=900          API access token (JWT) validity: 15m.
+#   ssoSessionIdleTimeout=86400      24h idle timeout for local dev convenience.
+#   ssoSessionMaxLifespan=86400      24h hard cap.
+#   clientSessionIdleTimeout=86400   Refresh-token idle window.
+#   clientSessionMaxLifespan=86400   Refresh-token hard cap.
+#   accessCodeLifespanLogin=1800     30m max age of a rendered login form.
+#   accessCodeLifespanUserAction=900 15m max age of in-session action pages.
+#   bruteForceProtected=true         Lock account temporarily after repeated bad passwords.
+#   permanentLockout=false           Lockouts self-heal — no admin unlock needed.
+#   failureFactor=10                 10 failures before lockout kicks in.
+#   waitIncrementSeconds=60          Each further failure adds 60s.
+#   maxFailureWaitSeconds=900        Max lockout 15m.
+#   quickLoginCheckMilliSeconds=1000 2 attempts within 1s considered rapid-fire script.
+#   minimumQuickLoginWaitSeconds=60  Draws 60s wait.
+#   maxDeltaTimeSeconds=43200        Failure counter resets after 12h.
+REALM_POLICY_JSON="\"editUsernameAllowed\":true,\"resetPasswordAllowed\":true,\"accessTokenLifespan\":900,\"ssoSessionIdleTimeout\":86400,\"ssoSessionMaxLifespan\":86400,\"clientSessionIdleTimeout\":86400,\"clientSessionMaxLifespan\":86400,\"accessCodeLifespanLogin\":1800,\"accessCodeLifespanUserAction\":900,\"bruteForceProtected\":true,\"permanentLockout\":false,\"failureFactor\":10,\"waitIncrementSeconds\":60,\"maxFailureWaitSeconds\":900,\"quickLoginCheckMilliSeconds\":1000,\"minimumQuickLoginWaitSeconds\":60,\"maxDeltaTimeSeconds\":43200"
+
+if [ "$REALM_STATUS" = "200" ]; then
+  echo "Realm '$REALM_NAME' already exists. Updating settings..."
+  curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{${REALM_POLICY_JSON}}" > /dev/null
+else
+  echo "Creating Realm '$REALM_NAME'..."
+  curl -s -X POST "${KEYCLOAK_URL}/admin/realms" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{\"realm\":\"${REALM_NAME}\",\"enabled\":true,${REALM_POLICY_JSON}}" > /dev/null
+fi
+
+# --- 2. Roles Setup ---
+echo "[2/4] Creating Realm Roles in '$REALM_NAME'..."
+ROLES=("admin" "microservice" "user" "authenticated" "guest_access")
+for role in "${ROLES[@]}"; do
+  ROLE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles/${role}")
+  if [ "$ROLE_STATUS" = "200" ]; then
+    echo "Role '$role' already exists"
+  else
+    curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles" \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "Content-Type: application/json" \
+      -d "{\"name\":\"${role}\"}" > /dev/null
+    echo "Role '$role' created"
+  fi
+done
+
+# --- 3. Clients Generation ---
+echo "[3/4] Generating Service Clients in '$REALM_NAME' realm..."
+CLIENTS=(
+  "service-sql-gateway"
+  "service-data-sync"
+  "service-flow-service"
+  "service-system-details"
+  "service-ai-studio"
+  "service-jupyter"
+  "service-openmetadata"
+  "license"
+  "frontend"
+  "service-mlflow"
+  "service-gravitino"
+  "service-duckdb"
+  "service-opa-bundle"
+  "service-openobserve"
+)
+
+for client in "${CLIENTS[@]}"; do
+  if [ "$client" == "frontend" ]; then
+    echo "🌐 Configuring Frontend Client..."
+    PAYLOAD=$(cat <<EOF
+{
+  "clientId": "frontend",
+  "enabled": true,
+  "publicClient": true,
+  "standardFlowEnabled": true,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": false,
+  "redirectUris": ["*"],
+  "webOrigins": ["*"],
+  "attributes": {
+    "pkce.code.challenge.method": "S256",
+    "use.refresh.tokens": "true",
+    "post.logout.redirect.uris": "*"
+  }
+}
+EOF
+)
+    create_or_update_client "frontend" "$PAYLOAD"
+
+    # Configure Audience Mapper for service-jupyter in frontend client
+    add_protocol_mapper "frontend" "service-jupyter-audience" "oidc-audience-mapper" '{
+      "included.client.audience": "service-jupyter",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+    }'
+
+  elif [ "$client" == "service-mlflow" ]; then
+    echo "⚙️ Configuring MLflow Service Client..."
+    PAYLOAD=$(cat <<EOF
+{
+  "clientId": "service-mlflow",
+  "enabled": true,
+  "publicClient": false,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "standardFlowEnabled": true,
+  "implicitFlowEnabled": true,
+  "directAccessGrantsEnabled": true,
+  "authorizationServicesEnabled": true,
+  "redirectUris": ["*"],
+  "webOrigins": ["*"],
+  "attributes": {
+    "access.token.lifespan": "31536000",
+    "post.logout.redirect.uris": "*"
+  }
+}
+EOF
+)
+    create_or_update_client "service-mlflow" "$PAYLOAD"
+    assign_role_to_service_account "service-mlflow" "microservice"
+
+    # Add realm roles to groups mapper for MLflow OIDC auth
+    add_protocol_mapper "service-mlflow" "realm roles to groups" "oidc-usermodel-realm-role-mapper" '{
+      "claim.name": "groups",
+      "jsonType.label": "String",
+      "id.token.claim": "true",
+      "access.token.claim": "true",
+      "userinfo.token.claim": "true",
+      "introspection.token.claim": "true",
+      "multivalued": "true"
+    }'
+
+  elif [ "$client" == "service-gravitino" ]; then
+    echo "⚙️ Configuring Gravitino Service Client..."
+    PAYLOAD=$(cat <<EOF
+{
+  "clientId": "service-gravitino",
+  "enabled": true,
+  "publicClient": false,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "standardFlowEnabled": true,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": true,
+  "redirectUris": ["/*"],
+  "webOrigins": ["*"],
+  "attributes": {
+    "access.token.lifespan": "31536000"
+  }
+}
+EOF
+)
+    create_or_update_client "service-gravitino" "$PAYLOAD"
+    assign_role_to_service_account "service-gravitino" "microservice"
+
+    # Add audience mapper for service-gravitino
+    add_protocol_mapper "service-gravitino" "gravitino-audience" "oidc-audience-mapper" '{
+      "included.client.audience": "service-gravitino",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+    }'
+
+  elif [ "$client" == "service-duckdb" ]; then
+    echo "⚙️ Configuring DuckDB Federation Service Client..."
+    PAYLOAD=$(cat <<EOF
+{
+  "clientId": "service-duckdb",
+  "enabled": true,
+  "publicClient": false,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "standardFlowEnabled": true,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": true,
+  "redirectUris": ["/*"],
+  "webOrigins": ["*"],
+  "attributes": {
+    "access.token.lifespan": "31536000"
+  }
+}
+EOF
+)
+    create_or_update_client "service-duckdb" "$PAYLOAD"
+    assign_role_to_service_account "service-duckdb" "microservice"
+
+    # Add audience mapper for service-duckdb
+    add_protocol_mapper "service-duckdb" "duckdb-audience" "oidc-audience-mapper" '{
+      "included.client.audience": "service-duckdb",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+    }'
+
+  else
+    echo "⚙️ Configuring Service Client: $client ..."
+    IMPLICIT_FLOW="false"
+    STANDARD_FLOW="false"
+    REDIRECT_URIS="[]"
+    WEB_ORIGINS="[]"
+    if [ "$client" == "service-openmetadata" ]; then
+      IMPLICIT_FLOW="true"
+      STANDARD_FLOW="true"
+      REDIRECT_URIS='["*"]'
+      WEB_ORIGINS='["*"]'
+    elif [ "$client" == "service-openobserve" ]; then
+      IMPLICIT_FLOW="false"
+      STANDARD_FLOW="true"
+      REDIRECT_URIS='["*"]'
+      WEB_ORIGINS='["*"]'
+    fi
+
+    PAYLOAD=$(cat <<EOF
+{
+  "clientId": "${client}",
+  "enabled": true,
+  "publicClient": false,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "standardFlowEnabled": ${STANDARD_FLOW},
+  "implicitFlowEnabled": ${IMPLICIT_FLOW},
+  "directAccessGrantsEnabled": false,
+  "redirectUris": ${REDIRECT_URIS},
+  "webOrigins": ${WEB_ORIGINS},
+  "attributes": {
+    "access.token.lifespan": "31536000"
+  }
+}
+EOF
+)
+    create_or_update_client "$client" "$PAYLOAD"
+    assign_role_to_service_account "$client" "microservice"
+
+    if [ "$client" == "service-openobserve" ]; then
+      echo "🔑 Configuring Audience Mapper for service-openobserve..."
+      add_protocol_mapper "service-openobserve" "service-openobserve-audience" "oidc-audience-mapper" '{
+        "included.client.audience": "service-openobserve",
+        "id.token.claim": "false",
+        "access.token.claim": "true",
+        "introspection.token.claim": "true"
+      }'
+    fi
+
+    if [ "$client" == "service-ai-studio" ]; then
+      echo "🔑 Adding hardcoded 'email' claim mapper to $client (for MLflow service auth)..."
+      add_protocol_mapper "$client" "mlflow-service-email" "oidc-hardcoded-claim-mapper" '{
+        "claim.name": "email",
+        "claim.value": "ml-service@iidrak.internal",
+        "jsonType.label": "String",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "introspection.token.claim": "true",
+        "userinfo.token.claim": "true"
+      }'
+    fi
+  fi
+done
+
+# --- 4. Extra Client Configurations (Theme, cms-service, cms-mlflow-service, IsAdminRoleMapper, User Storage) ---
+echo "[4/4] Finalizing theme and custom client mappings..."
+
+echo "🎨 Updating Login Theme of '$REALM_NAME' realm to 'nexaris'..."
+curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"loginTheme":"nexaris"}' > /dev/null || echo "Failed to set login theme to nexaris"
+
+echo "📦 Ensuring 'cms-service' exists in '$REALM_NAME' realm with Service Account Roles..."
+CMS_PAYLOAD=$(cat <<EOF
+{
+  "clientId": "cms-service",
+  "enabled": true,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "publicClient": false,
+  "authorizationServicesEnabled": true,
+  "directAccessGrantsEnabled": true,
+  "redirectUris": ["*"],
+  "webOrigins": ["*"],
+  "adminUrl": "*",
+  "attributes": {
+    "access.token.lifespan": "86400"
+  }
+}
+EOF
+)
+create_or_update_client "cms-service" "$CMS_PAYLOAD"
+
+echo "👑 Assigning management roles to 'cms-service' service account..."
+CMS_ROLES=("view-identity-providers" "manage-identity-providers" "manage-users" "query-users" "view-users" "manage-realm" "impersonation")
+for role in "${CMS_ROLES[@]}"; do
+  assign_client_role_to_user "service-account-cms-service" "realm-management" "$role"
+done
+
+echo "🔑 Configuring Audience Mapper for service-jupyter in cms-service client..."
+add_protocol_mapper "cms-service" "service-jupyter-audience" "oidc-audience-mapper" '{
+  "included.client.audience": "service-jupyter",
+  "id.token.claim": "false",
+  "access.token.claim": "true",
+  "introspection.token.claim": "true"
+}'
+
+# OpenMetadata 2.1+ rejects a Keycloak token unless its audience includes OpenMetadata's own
+# client (service-openmetadata); the services it trusts as admins call its API with their
+# service-account tokens, and the CMS calls it on a user's behalf with that user's token
+# (issued to the frontend client), so all of these tokens must name it too.
+echo "🔑 Configuring service-openmetadata audience on the clients that call OpenMetadata..."
+for om_caller in "frontend" "cms-service" "service-sql-gateway" "service-data-sync"; do
+  add_protocol_mapper "$om_caller" "service-openmetadata-audience" "oidc-audience-mapper" '{
+    "included.client.audience": "service-openmetadata",
+    "id.token.claim": "false",
+    "access.token.claim": "true",
+    "introspection.token.claim": "true"
+  }'
+done
+
+# OpenMetadata 2.1+ also refuses a token that says email_verified=false. Service accounts have no
+# email, yet the built-in "email" client scope still adds email_verified=false to their tokens, so
+# it is removed from the service clients. User tokens (frontend) keep it.
+EMAIL_SCOPE_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/client-scopes" | \
+  tr -d '\n\r ' | grep -o '"id":"[^"]*","name":"email"' | head -n1 | cut -d'"' -f4)
+for om_service in "cms-service" "service-sql-gateway" "service-data-sync"; do
+  OM_SERVICE_UUID=$(get_client_uuid "$om_service")
+  if [ -n "$OM_SERVICE_UUID" ] && [ -n "$EMAIL_SCOPE_ID" ]; then
+    curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $TOKEN" \
+      "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${OM_SERVICE_UUID}/default-client-scopes/${EMAIL_SCOPE_ID}"
+  fi
+done
+
+echo "🔌 Adding IsAdminRoleMapper custom mapper to 'frontend', 'service-openmetadata', and 'cms-service' clients..."
+for target_client in "frontend" "service-openmetadata" "cms-service"; do
+  add_protocol_mapper "$target_client" "Is Admin Mapper" "oidc-is-admin-role-mapper" '{
+    "id.token.claim": "true",
+    "access.token.claim": "true",
+    "userinfo.token.claim": "true",
+    "default.role": "DataConsumer"
+  }'
+done
+
+echo "📦 Ensuring 'cms-mlflow-service' exists in '$REALM_NAME' realm..."
+CMS_MLFLOW_PAYLOAD=$(cat <<EOF
+{
+  "clientId": "cms-mlflow-service",
+  "enabled": true,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "publicClient": false,
+  "standardFlowEnabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "attributes": {
+    "access.token.lifespan": "31536000"
+  }
+}
+EOF
+)
+create_or_update_client "cms-mlflow-service" "$CMS_MLFLOW_PAYLOAD"
+assign_role_to_service_account "cms-mlflow-service" "microservice"
+
+echo "🔑 Adding hardcoded 'email' claim mapper to cms-mlflow-service (for MLflow service auth)..."
+add_protocol_mapper "cms-mlflow-service" "mlflow-service-email" "oidc-hardcoded-claim-mapper" '{
+  "claim.name": "email",
+  "claim.value": "ml-service@iidrak.internal",
+  "jsonType.label": "String",
+  "id.token.claim": "true",
+  "access.token.claim": "true",
+  "introspection.token.claim": "true",
+  "userinfo.token.claim": "true"
+}'
+
+echo "🔌 Registering Strapi User Storage Provider component..."
+REALM_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+REALM_ID=${REALM_ID:-$REALM_NAME}
+
+EXISTING_COMP=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/components?name=Strapi%20Backend" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$') || true
+
+if [ -z "$EXISTING_COMP" ]; then
+  curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/components" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"name\": \"Strapi Backend\",
+      \"providerId\": \"strapi-user-provider\",
+      \"providerType\": \"org.keycloak.storage.UserStorageProvider\",
+      \"parentId\": \"${REALM_ID}\",
+      \"config\": {
+        \"strapiBaseUrl\": [\"${STRAPI_BASE_URL}\"],
+        \"strapiAuthPath\": [\"/api/auth/local\"],
+        \"authParamValue\": [\"strapi\"],
+        \"priority\": [\"0\"]
+      }
+    }" > /dev/null
+  echo "✅ Strapi User Storage Provider registered successfully."
+else
+  echo "ℹ️ Strapi User Storage Provider component already registered."
+fi
+
+# Print out all generated secrets as summary
+echo ""
+echo "================ KEYCLOAK CLIENT SECRETS ================"
+for client in "${CLIENTS[@]}" "cms-service" "cms-mlflow-service"; do
+  CLIENT_UUID=$(get_client_uuid "$client")
+  if [ -n "$CLIENT_UUID" ]; then
+    SECRET=$(get_client_secret "$CLIENT_UUID")
+    if [ -n "$SECRET" ]; then
+      echo "✅ Client: $client | Secret: $SECRET"
+    else
+      echo "✅ Client: $client | (No client secret/public client)"
+    fi
+  else
+    echo "⚠️ Client: $client | (Could not find client)"
+  fi
+done
+echo "========================================================="
+echo ""
+echo "✅ KEYCLOAK SETUP COMPLETED SUCCESSFULLY"
+echo "---------------------------------------------------------"
