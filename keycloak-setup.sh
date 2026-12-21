@@ -1,6 +1,7 @@
 #!/bin/bash
-# keycloak-setup-local.sh
+# keycloak-setup.sh
 # Set up Keycloak realm, clients, roles, and components locally via curl REST APIs.
+# Synced with one-click-application/services/keycloak-setup.sh (plus local MLflow groups mapper).
 
 set -e
 
@@ -9,6 +10,7 @@ echo "---------- LOCAL KEYCLOAK SCRIPT EXECUTION ----------"
 # Configuration variables (can be overridden by environment variables)
 REALM_NAME=${REALM_NAME:-"default_gmail_5"}
 DOMAIN=${DOMAIN:-"localhost"}
+SSL_ENABLED=${SSL_ENABLED:-"false"}
 ADMIN_USER=${ADMIN_USER:-"admin"}
 ADMIN_PASSWORD=${ADMIN_PASSWORD:-"admin"}
 STRAPI_BASE_URL=${STRAPI_BASE_URL:-"http://host.docker.internal:1337"}
@@ -170,14 +172,33 @@ add_protocol_mapper() {
     }" > /dev/null
 }
 
-# --- 0.5. Master Realm Admin Console Configuration ---
-echo "⚙️ Configuring master realm security-admin-console origins..."
+# --- 0.5. Master Realm Admin Console Configuration & SSL ---
+echo "⚙️ Configuring master realm SSL & security-admin-console origins..."
+if [ "$SSL_ENABLED" = "true" ]; then
+  REALM_SSL_PARAM="EXTERNAL"
+  echo "🔒 Setting master realm sslRequired=EXTERNAL (SSL Enabled)"
+else
+  REALM_SSL_PARAM="NONE"
+  echo "🌐 Setting master realm sslRequired=NONE (SSL Disabled / Non-SSL Mode)"
+fi
+curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/master" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"sslRequired\":\"${REALM_SSL_PARAM}\"}" > /dev/null || echo "Failed to set master realm sslRequired"
+
 CONSOLE_CLIENT_UUID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/master/clients?clientId=security-admin-console" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true)
-if [ -n "$CONSOLE_CLIENT_UUID" ] && [ -n "$DOMAIN" ]; then
+if [ -n "$CONSOLE_CLIENT_UUID" ]; then
+  if [ "$SSL_ENABLED" = "true" ] && [ -n "$DOMAIN" ]; then
+    CONSOLE_PAYLOAD="{\"redirectUris\":[\"/admin/master/console/*\",\"https://${DOMAIN}/keycloak/admin/master/console/*\"],\"webOrigins\":[\"+\",\"https://${DOMAIN}\"]}"
+  elif [ -n "$DOMAIN" ]; then
+    CONSOLE_PAYLOAD="{\"redirectUris\":[\"/admin/master/console/*\",\"https://${DOMAIN}/keycloak/admin/master/console/*\",\"http://${DOMAIN}/keycloak/admin/master/console/*\",\"*\"],\"webOrigins\":[\"+\",\"*\",\"https://${DOMAIN}\",\"http://${DOMAIN}\"]}"
+  else
+    CONSOLE_PAYLOAD="{\"redirectUris\":[\"/admin/master/console/*\",\"*\"],\"webOrigins\":[\"+\",\"*\"]}"
+  fi
   curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/master/clients/${CONSOLE_CLIENT_UUID}" \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
-    -d "{\"redirectUris\":[\"/admin/master/console/*\",\"https://${DOMAIN}/keycloak/admin/master/console/*\"],\"webOrigins\":[\"+\",\"https://${DOMAIN}\"]}" > /dev/null || echo "Failed to update master admin console origins"
+    -d "$CONSOLE_PAYLOAD" > /dev/null || echo "Failed to update master admin console origins"
 fi
 
 # --- 1. Realm Management & Security Policy ---
@@ -200,7 +221,7 @@ REALM_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer 
 #   quickLoginCheckMilliSeconds=1000 2 attempts within 1s considered rapid-fire script.
 #   minimumQuickLoginWaitSeconds=60  Draws 60s wait.
 #   maxDeltaTimeSeconds=43200        Failure counter resets after 12h.
-REALM_POLICY_JSON="\"editUsernameAllowed\":true,\"resetPasswordAllowed\":true,\"accessTokenLifespan\":900,\"ssoSessionIdleTimeout\":86400,\"ssoSessionMaxLifespan\":86400,\"clientSessionIdleTimeout\":86400,\"clientSessionMaxLifespan\":86400,\"accessCodeLifespanLogin\":1800,\"accessCodeLifespanUserAction\":900,\"bruteForceProtected\":true,\"permanentLockout\":false,\"failureFactor\":10,\"waitIncrementSeconds\":60,\"maxFailureWaitSeconds\":900,\"quickLoginCheckMilliSeconds\":1000,\"minimumQuickLoginWaitSeconds\":60,\"maxDeltaTimeSeconds\":43200"
+REALM_POLICY_JSON="\"sslRequired\":\"${REALM_SSL_PARAM}\",\"editUsernameAllowed\":true,\"resetPasswordAllowed\":true,\"accessTokenLifespan\":900,\"ssoSessionIdleTimeout\":86400,\"ssoSessionMaxLifespan\":86400,\"clientSessionIdleTimeout\":86400,\"clientSessionMaxLifespan\":86400,\"accessCodeLifespanLogin\":1800,\"accessCodeLifespanUserAction\":900,\"bruteForceProtected\":true,\"permanentLockout\":false,\"failureFactor\":10,\"waitIncrementSeconds\":60,\"maxFailureWaitSeconds\":900,\"quickLoginCheckMilliSeconds\":1000,\"minimumQuickLoginWaitSeconds\":60,\"maxDeltaTimeSeconds\":43200"
 
 if [ "$REALM_STATUS" = "200" ]; then
   echo "Realm '$REALM_NAME' already exists. Updating settings..."
@@ -254,6 +275,16 @@ CLIENTS=(
 for client in "${CLIENTS[@]}"; do
   if [ "$client" == "frontend" ]; then
     echo "🌐 Configuring Frontend Client..."
+    if [ "$SSL_ENABLED" = "true" ] && [ -n "$DOMAIN" ]; then
+      FRONTEND_REDIRECT_URIS="[\"https://${DOMAIN}/*\"]"
+      FRONTEND_WEB_ORIGINS="[\"https://${DOMAIN}\"]"
+    elif [ -n "$DOMAIN" ]; then
+      FRONTEND_REDIRECT_URIS="[\"https://${DOMAIN}/*\",\"http://${DOMAIN}/*\",\"*\"]"
+      FRONTEND_WEB_ORIGINS="[\"+\",\"*\",\"https://${DOMAIN}\",\"http://${DOMAIN}\"]"
+    else
+      FRONTEND_REDIRECT_URIS='["*"]'
+      FRONTEND_WEB_ORIGINS='["+","*"]'
+    fi
     PAYLOAD=$(cat <<EOF
 {
   "clientId": "frontend",
@@ -262,8 +293,8 @@ for client in "${CLIENTS[@]}"; do
   "standardFlowEnabled": true,
   "directAccessGrantsEnabled": false,
   "serviceAccountsEnabled": false,
-  "redirectUris": ["*"],
-  "webOrigins": ["*"],
+  "redirectUris": ${FRONTEND_REDIRECT_URIS},
+  "webOrigins": ${FRONTEND_WEB_ORIGINS},
   "attributes": {
     "pkce.code.challenge.method": "S256",
     "use.refresh.tokens": "true",
@@ -556,6 +587,25 @@ add_protocol_mapper "cms-mlflow-service" "mlflow-service-email" "oidc-hardcoded-
   "userinfo.token.claim": "true"
 }'
 
+# Deep Research (DeerFlow): its own client-credentials client, like MLflow's callers. AI Studio accepts only this
+# client's tokens on DeerFlow's callbacks; DeerFlow accepts service-ai-studio's. No microservice role: DeerFlow never
+# calls the CMS. The CMS passes the secret to the Deep Research release (App Config KC_SVC_DEERFLOW_CLIENT_SECRET).
+echo "📦 Ensuring 'service-deer-flow' exists in '$REALM_NAME' realm..."
+DEERFLOW_PAYLOAD=$(cat <<EOF
+{
+  "clientId": "service-deer-flow",
+  "enabled": true,
+  "clientAuthenticatorType": "client-secret",
+  "serviceAccountsEnabled": true,
+  "publicClient": false,
+  "standardFlowEnabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false
+}
+EOF
+)
+create_or_update_client "service-deer-flow" "$DEERFLOW_PAYLOAD"
+
 echo "🔌 Registering Strapi User Storage Provider component..."
 REALM_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
 REALM_ID=${REALM_ID:-$REALM_NAME}
@@ -586,7 +636,7 @@ fi
 # Print out all generated secrets as summary
 echo ""
 echo "================ KEYCLOAK CLIENT SECRETS ================"
-for client in "${CLIENTS[@]}" "cms-service" "cms-mlflow-service"; do
+for client in "${CLIENTS[@]}" "cms-service" "cms-mlflow-service" "service-deer-flow"; do
   CLIENT_UUID=$(get_client_uuid "$client")
   if [ -n "$CLIENT_UUID" ]; then
     SECRET=$(get_client_secret "$CLIENT_UUID")
