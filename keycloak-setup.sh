@@ -1,30 +1,43 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # keycloak-setup.sh
 # Set up Keycloak realm, clients, roles, and components locally via curl REST APIs.
 # Synced with one-click-application/services/keycloak-setup.sh (plus local MLflow groups mapper).
 
-set -e
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+die() { echo "❌ Error: $*" >&2; exit 1; }
+for cmd in curl jq; do
+  command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required but not found in PATH."
+done
+
+# shellcheck source=scripts/load-env.sh
+source "${SCRIPT_DIR}/scripts/load-env.sh"
+load_env "${SCRIPT_DIR}/.env"
 
 echo "---------- LOCAL KEYCLOAK SCRIPT EXECUTION ----------"
 
-# Configuration variables (can be overridden by environment variables)
+# Configuration variables (CLI env overrides > .env > local defaults)
 REALM_NAME=${REALM_NAME:-"default_gmail_5"}
 DOMAIN=${DOMAIN:-"localhost"}
 SSL_ENABLED=${SSL_ENABLED:-"false"}
-ADMIN_USER=${ADMIN_USER:-"admin"}
-ADMIN_PASSWORD=${ADMIN_PASSWORD:-"admin"}
+ADMIN_USER=${ADMIN_USER:-${KEYCLOAK_ADMIN:-"admin"}}
+ADMIN_PASSWORD=${ADMIN_PASSWORD:-${KEYCLOAK_ADMIN_PASSWORD:-"admin"}}
 STRAPI_BASE_URL=${STRAPI_BASE_URL:-"http://host.docker.internal:1337"}
+
+CURL_TIMEOUT_ARGS=(--connect-timeout 5 --max-time 30)
 
 # Auto-detect Keycloak URL
 KEYCLOAK_URL=""
+TOKEN=""
 for possible_url in "http://localhost:8090/keycloak" "http://localhost:8090" "http://localhost:8080/keycloak" "http://localhost:8080"; do
   echo "Checking connection to Keycloak at ${possible_url}..."
-  TEST_TOKEN=$(curl -s --fail -X POST "${possible_url}/realms/master/protocol/openid-connect/token" \
+  TEST_TOKEN=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" --fail -X POST "${possible_url}/realms/master/protocol/openid-connect/token" \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    -d "username=${ADMIN_USER}" \
-    -d "password=${ADMIN_PASSWORD}" \
+    --data-urlencode "username=${ADMIN_USER}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
     -d "grant_type=password" \
-    -d "client_id=admin-cli" | tr -d '\n\r ' | grep -o '"access_token":"[^"]*' | head -n1 | grep -o '[^"]*$') || true
+    -d "client_id=admin-cli" 2>/dev/null | jq -r '.access_token // empty' 2>/dev/null) || true
 
   if [ -n "$TEST_TOKEN" ]; then
     KEYCLOAK_URL="${possible_url}"
@@ -41,46 +54,74 @@ if [ -z "$KEYCLOAK_URL" ]; then
 fi
 
 # REST API Helper Functions
+kc_api() {
+  local method="$1" path="$2" data="${3:-}"
+  local tmp_body http_code curl_rc=0
+  tmp_body="$(mktemp)"
+  if [ -n "$data" ]; then
+    http_code=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" -o "$tmp_body" -w '%{http_code}' \
+      -X "$method" "${KEYCLOAK_URL}${path}" \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "Content-Type: application/json" \
+      --data-binary "$data") || curl_rc=$?
+  else
+    http_code=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" -o "$tmp_body" -w '%{http_code}' \
+      -X "$method" "${KEYCLOAK_URL}${path}" \
+      -H "Authorization: Bearer $TOKEN") || curl_rc=$?
+  fi
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$tmp_body"
+    die "Keycloak API ${method} ${path} failed (curl exit ${curl_rc})"
+  fi
+  if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+    local err_body; err_body="$(cat "$tmp_body")"; rm -f "$tmp_body"
+    die "Keycloak API ${method} ${path} failed with HTTP ${http_code}: ${err_body}"
+  fi
+  cat "$tmp_body"
+  rm -f "$tmp_body"
+}
+
 get_client_uuid() {
   local cid=$1
-  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients?clientId=${cid}" | \
-    tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+  curl -sSf "${CURL_TIMEOUT_ARGS[@]}" -G -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "clientId=${cid}" \
+    "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients" \
+    | jq -r --arg cid "$cid" '[.[] | select(.clientId == $cid)][0].id // empty'
 }
 
 get_user_uuid() {
   local username=$1
-  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users?username=${username}" | \
-    tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+  curl -sSf "${CURL_TIMEOUT_ARGS[@]}" -G -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "username=${username}" \
+    --data-urlencode "exact=true" \
+    "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users" \
+    | jq -r --arg u "$username" '[.[] | select(.username == $u)][0].id // empty'
 }
 
 get_role_info() {
   local role_name=$1
-  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles/${role_name}"
+  kc_api GET "/admin/realms/${REALM_NAME}/roles/${role_name}"
 }
 
 get_client_secret() {
   local client_uuid=$1
-  curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/client-secret" | \
-    tr -d '\n\r ' | grep -o '"value":"[^"]*' | head -n1 | grep -o '[^"]*$' || true
+  curl -sS "${CURL_TIMEOUT_ARGS[@]}" -H "Authorization: Bearer $TOKEN" \
+    "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/client-secret" \
+    | jq -r '.value // empty' 2>/dev/null || true
 }
 
 create_or_update_client() {
   local client_id=$1
   local payload=$2
 
-  local client_uuid=$(get_client_uuid "$client_id")
+  local client_uuid
+  client_uuid=$(get_client_uuid "$client_id")
   if [ -n "$client_uuid" ]; then
     echo "⚙️ Client '$client_id' already exists. Updating configuration..."
-    curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}" \
-      -H "Authorization: Bearer $TOKEN" \
-      -H "Content-Type: application/json" \
-      -d "$payload" > /dev/null
+    kc_api PUT "/admin/realms/${REALM_NAME}/clients/${client_uuid}" "$payload" > /dev/null
   else
     echo "⚙️ Creating client '$client_id'..."
-    curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients" \
-      -H "Authorization: Bearer $TOKEN" \
-      -H "Content-Type: application/json" \
-      -d "$payload" > /dev/null
+    kc_api POST "/admin/realms/${REALM_NAME}/clients" "$payload" > /dev/null
   fi
 }
 
@@ -89,7 +130,8 @@ assign_role_to_service_account() {
   local role_name=$2
 
   local username="service-account-${client}"
-  local user_uuid=$(get_user_uuid "$username")
+  local user_uuid
+  user_uuid=$(get_user_uuid "$username")
 
   # Retry a couple of times as Keycloak asynchronously creates service accounts
   if [ -z "$user_uuid" ]; then
@@ -98,20 +140,19 @@ assign_role_to_service_account() {
   fi
 
   if [ -n "$user_uuid" ]; then
-    local role_info=$(get_role_info "$role_name")
-    local role_uuid=$(echo "$role_info" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+    local role_info role_uuid role_payload
+    role_info=$(get_role_info "$role_name")
+    role_uuid=$(printf '%s' "$role_info" | jq -r '.id // empty')
 
     if [ -n "$role_uuid" ]; then
       echo "🔑 Assigning '$role_name' role to service account of client '$client'..."
-      curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/realm" \
-        -H "Authorization: Bearer $TOKEN" \
-        -H "Content-Type: application/json" \
-        -d "[{\"id\":\"${role_uuid}\",\"name\":\"${role_name}\"}]" > /dev/null
+      role_payload=$(jq -nc --arg id "$role_uuid" --arg name "$role_name" '[{id: $id, name: $name}]')
+      kc_api POST "/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/realm" "$role_payload" > /dev/null
     else
-      echo "⚠️ Could not find role ID for role: $role_name"
+      echo "⚠️ Could not find role ID for role: $role_name" >&2
     fi
   else
-    echo "⚠️ Could not find user UUID for service account username: $username"
+    echo "⚠️ Could not find user UUID for service account username: $username" >&2
   fi
 }
 
@@ -120,24 +161,24 @@ assign_client_role_to_user() {
   local client_id=$2
   local role_name=$3
 
-  local user_uuid=$(get_user_uuid "$target_username")
-  local client_uuid=$(get_client_uuid "$client_id")
+  local user_uuid client_uuid
+  user_uuid=$(get_user_uuid "$target_username")
+  client_uuid=$(get_client_uuid "$client_id")
 
   if [ -n "$user_uuid" ] && [ -n "$client_uuid" ]; then
-    local role_info=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/roles/${role_name}")
-    local role_uuid=$(echo "$role_info" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+    local role_info role_uuid role_payload
+    role_info=$(kc_api GET "/admin/realms/${REALM_NAME}/clients/${client_uuid}/roles/${role_name}")
+    role_uuid=$(printf '%s' "$role_info" | jq -r '.id // empty')
 
     if [ -n "$role_uuid" ]; then
       echo "👑 Assigning client role '$role_name' from client '$client_id' to user '$target_username'..."
-      curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/clients/${client_uuid}" \
-        -H "Authorization: Bearer $TOKEN" \
-        -H "Content-Type: application/json" \
-        -d "[{\"id\":\"${role_uuid}\",\"name\":\"${role_name}\"}]" > /dev/null
+      role_payload=$(jq -nc --arg id "$role_uuid" --arg name "$role_name" '[{id: $id, name: $name}]')
+      kc_api POST "/admin/realms/${REALM_NAME}/users/${user_uuid}/role-mappings/clients/${client_uuid}" "$role_payload" > /dev/null
     else
-      echo "⚠️ Could not find role ID for client role: $role_name"
+      echo "⚠️ Could not find role ID for client role: $role_name" >&2
     fi
   else
-    echo "⚠️ Could not find user UUID ($target_username) or client UUID ($client_id)"
+    echo "⚠️ Could not find user UUID ($target_username) or client UUID ($client_id)" >&2
   fi
 }
 
@@ -147,29 +188,29 @@ add_protocol_mapper() {
   local mapper_type=$3
   local config_json=$4
 
-  local client_uuid=$(get_client_uuid "$client_id")
+  local client_uuid
+  client_uuid=$(get_client_uuid "$client_id")
   if [ -z "$client_uuid" ]; then
-    echo "⚠️ Could not find client UUID for: $client_id"
+    echo "⚠️ Could not find client UUID for: $client_id" >&2
     return 1
   fi
 
-  # Check if mapper already exists
-  local existing_mappers=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models")
-  if echo "$existing_mappers" | tr -d '\n\r ' | grep -q "\"name\":\"${mapper_name}\""; then
-    echo "ℹ️ Protocol mapper '$mapper_name' already exists for client '$client_id'"
-    return 0
-  fi
+  # Check if mapper already exists (exact name match via jq — preserves spaces in mapper names)
+  local existing_id payload
+  existing_id=$(kc_api GET "/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models" \
+    | jq -r --arg name "$mapper_name" '[.[] | select(.name == $name)][0].id // empty')
 
-  echo "🔌 Adding protocol mapper '$mapper_name' to '$client_id'..."
-  curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{
-      \"name\": \"${mapper_name}\",
-      \"protocol\": \"openid-connect\",
-      \"protocolMapper\": \"${mapper_type}\",
-      \"config\": ${config_json}
-    }" > /dev/null
+  if [ -n "$existing_id" ]; then
+    echo "ℹ️ Protocol mapper '$mapper_name' already exists for '$client_id'. Updating..."
+    payload=$(jq -nc --arg id "$existing_id" --arg name "$mapper_name" --arg type "$mapper_type" --argjson config "$config_json" \
+      '{id: $id, name: $name, protocol: "openid-connect", protocolMapper: $type, config: $config}')
+    kc_api PUT "/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models/${existing_id}" "$payload" > /dev/null
+  else
+    echo "🔌 Adding protocol mapper '$mapper_name' to '$client_id'..."
+    payload=$(jq -nc --arg name "$mapper_name" --arg type "$mapper_type" --argjson config "$config_json" \
+      '{name: $name, protocol: "openid-connect", protocolMapper: $type, config: $config}')
+    kc_api POST "/admin/realms/${REALM_NAME}/clients/${client_uuid}/protocol-mappers/models" "$payload" > /dev/null
+  fi
 }
 
 # --- 0.5. Master Realm Admin Console Configuration & SSL ---
@@ -181,12 +222,12 @@ else
   REALM_SSL_PARAM="NONE"
   echo "🌐 Setting master realm sslRequired=NONE (SSL Disabled / Non-SSL Mode)"
 fi
-curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/master" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"sslRequired\":\"${REALM_SSL_PARAM}\"}" > /dev/null || echo "Failed to set master realm sslRequired"
+kc_api PUT "/admin/realms/master" "{\"sslRequired\":\"${REALM_SSL_PARAM}\"}" > /dev/null
 
-CONSOLE_CLIENT_UUID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/master/clients?clientId=security-admin-console" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$' || true)
+CONSOLE_CLIENT_UUID=$(curl -sSf "${CURL_TIMEOUT_ARGS[@]}" -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "clientId=security-admin-console" \
+  "${KEYCLOAK_URL}/admin/realms/master/clients" \
+  | jq -r '[.[] | select(.clientId == "security-admin-console")][0].id // empty')
 if [ -n "$CONSOLE_CLIENT_UUID" ]; then
   if [ "$SSL_ENABLED" = "true" ] && [ -n "$DOMAIN" ]; then
     CONSOLE_PAYLOAD="{\"redirectUris\":[\"/admin/master/console/*\",\"https://${DOMAIN}/keycloak/admin/master/console/*\"],\"webOrigins\":[\"+\",\"https://${DOMAIN}\"]}"
@@ -195,15 +236,12 @@ if [ -n "$CONSOLE_CLIENT_UUID" ]; then
   else
     CONSOLE_PAYLOAD="{\"redirectUris\":[\"/admin/master/console/*\",\"*\"],\"webOrigins\":[\"+\",\"*\"]}"
   fi
-  curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/master/clients/${CONSOLE_CLIENT_UUID}" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "$CONSOLE_PAYLOAD" > /dev/null || echo "Failed to update master admin console origins"
+  kc_api PUT "/admin/realms/master/clients/${CONSOLE_CLIENT_UUID}" "$CONSOLE_PAYLOAD" > /dev/null
 fi
 
 # --- 1. Realm Management & Security Policy ---
 echo "[1/4] Creating or updating Realm '$REALM_NAME'..."
-REALM_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}")
+REALM_STATUS=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}")
 
 # Realm session/token/security policy:
 #   accessTokenLifespan=900          API access token (JWT) validity: 15m.
@@ -225,30 +263,21 @@ REALM_POLICY_JSON="\"sslRequired\":\"${REALM_SSL_PARAM}\",\"editUsernameAllowed\
 
 if [ "$REALM_STATUS" = "200" ]; then
   echo "Realm '$REALM_NAME' already exists. Updating settings..."
-  curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{${REALM_POLICY_JSON}}" > /dev/null
+  kc_api PUT "/admin/realms/${REALM_NAME}" "{${REALM_POLICY_JSON}}" > /dev/null
 else
   echo "Creating Realm '$REALM_NAME'..."
-  curl -s -X POST "${KEYCLOAK_URL}/admin/realms" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{\"realm\":\"${REALM_NAME}\",\"enabled\":true,${REALM_POLICY_JSON}}" > /dev/null
+  kc_api POST "/admin/realms" "{\"realm\":\"${REALM_NAME}\",\"enabled\":true,${REALM_POLICY_JSON}}" > /dev/null
 fi
 
 # --- 2. Roles Setup ---
 echo "[2/4] Creating Realm Roles in '$REALM_NAME'..."
 ROLES=("admin" "microservice" "user" "authenticated" "guest_access")
 for role in "${ROLES[@]}"; do
-  ROLE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles/${role}")
+  ROLE_STATUS=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles/${role}")
   if [ "$ROLE_STATUS" = "200" ]; then
     echo "Role '$role' already exists"
   else
-    curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/roles" \
-      -H "Authorization: Bearer $TOKEN" \
-      -H "Content-Type: application/json" \
-      -d "{\"name\":\"${role}\"}" > /dev/null
+    kc_api POST "/admin/realms/${REALM_NAME}/roles" "{\"name\":\"${role}\"}" > /dev/null
     echo "Role '$role' created"
   fi
 done
@@ -479,10 +508,7 @@ done
 echo "[4/4] Finalizing theme and custom client mappings..."
 
 echo "🎨 Updating Login Theme of '$REALM_NAME' realm to 'nexaris'..."
-curl -s -X PUT "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"loginTheme":"nexaris"}' > /dev/null || echo "Failed to set login theme to nexaris"
+kc_api PUT "/admin/realms/${REALM_NAME}" '{"loginTheme":"nexaris"}' > /dev/null
 
 echo "📦 Ensuring 'cms-service' exists in '$REALM_NAME' realm with Service Account Roles..."
 CMS_PAYLOAD=$(cat <<EOF
@@ -536,13 +562,16 @@ done
 # OpenMetadata 2.1+ also refuses a token that says email_verified=false. Service accounts have no
 # email, yet the built-in "email" client scope still adds email_verified=false to their tokens, so
 # it is removed from the service clients. User tokens (frontend) keep it.
-EMAIL_SCOPE_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/client-scopes" | \
-  tr -d '\n\r ' | grep -o '"id":"[^"]*","name":"email"' | head -n1 | cut -d'"' -f4)
+EMAIL_SCOPE_ID=$(kc_api GET "/admin/realms/${REALM_NAME}/client-scopes" \
+  | jq -r '[.[] | select(.name == "email")][0].id // empty')
 for om_service in "cms-service" "service-sql-gateway" "service-data-sync"; do
   OM_SERVICE_UUID=$(get_client_uuid "$om_service")
   if [ -n "$OM_SERVICE_UUID" ] && [ -n "$EMAIL_SCOPE_ID" ]; then
-    curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $TOKEN" \
-      "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${OM_SERVICE_UUID}/default-client-scopes/${EMAIL_SCOPE_ID}"
+    del_code=$(curl -sS "${CURL_TIMEOUT_ARGS[@]}" -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer $TOKEN" \
+      "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/clients/${OM_SERVICE_UUID}/default-client-scopes/${EMAIL_SCOPE_ID}")
+    if [[ "$del_code" -ne 204 && "$del_code" -ne 200 && "$del_code" -ne 404 ]]; then
+      die "Failed to remove email scope from ${om_service} (HTTP ${del_code})"
+    fi
   fi
 done
 
@@ -607,30 +636,34 @@ EOF
 create_or_update_client "service-deer-flow" "$DEERFLOW_PAYLOAD"
 
 echo "🔌 Registering Strapi User Storage Provider component..."
-REALM_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$')
+REALM_ID=$(kc_api GET "/admin/realms/${REALM_NAME}" | jq -r '.id // empty')
 REALM_ID=${REALM_ID:-$REALM_NAME}
 
-EXISTING_COMP=$(curl -s -H "Authorization: Bearer $TOKEN" "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/components?name=Strapi%20Backend" | tr -d '\n\r ' | grep -o '"id":"[^"]*' | head -n1 | grep -o '[^"]*$') || true
+EXISTING_COMP=$(curl -sSf "${CURL_TIMEOUT_ARGS[@]}" -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "name=Strapi Backend" \
+  "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/components" \
+  | jq -r '[.[] | select(.name == "Strapi Backend" and .providerId == "strapi-user-provider")][0].id // empty')
+
+STRAPI_COMP_PAYLOAD=$(jq -nc --arg parentId "$REALM_ID" --arg baseUrl "$STRAPI_BASE_URL" '{
+  name: "Strapi Backend",
+  providerId: "strapi-user-provider",
+  providerType: "org.keycloak.storage.UserStorageProvider",
+  parentId: $parentId,
+  config: {
+    strapiBaseUrl: [$baseUrl],
+    strapiAuthPath: ["/api/auth/local"],
+    authParamValue: ["strapi"],
+    priority: ["0"]
+  }
+}')
 
 if [ -z "$EXISTING_COMP" ]; then
-  curl -s -X POST "${KEYCLOAK_URL}/admin/realms/${REALM_NAME}/components" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{
-      \"name\": \"Strapi Backend\",
-      \"providerId\": \"strapi-user-provider\",
-      \"providerType\": \"org.keycloak.storage.UserStorageProvider\",
-      \"parentId\": \"${REALM_ID}\",
-      \"config\": {
-        \"strapiBaseUrl\": [\"${STRAPI_BASE_URL}\"],
-        \"strapiAuthPath\": [\"/api/auth/local\"],
-        \"authParamValue\": [\"strapi\"],
-        \"priority\": [\"0\"]
-      }
-    }" > /dev/null
+  kc_api POST "/admin/realms/${REALM_NAME}/components" "$STRAPI_COMP_PAYLOAD" > /dev/null
   echo "✅ Strapi User Storage Provider registered successfully."
 else
-  echo "ℹ️ Strapi User Storage Provider component already registered."
+  STRAPI_COMP_UPDATE=$(jq -nc --arg id "$EXISTING_COMP" --argjson body "$STRAPI_COMP_PAYLOAD" '$body + {id: $id}')
+  kc_api PUT "/admin/realms/${REALM_NAME}/components/${EXISTING_COMP}" "$STRAPI_COMP_UPDATE" > /dev/null
+  echo "✅ Strapi User Storage Provider updated successfully."
 fi
 
 # Print out all generated secrets as summary

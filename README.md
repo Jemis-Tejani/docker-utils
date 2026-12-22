@@ -22,7 +22,7 @@ This stack provides all local backing services required for development and test
 - [Service Details](#service-details)
   - [Core Services](#core-services)
     - [Keycloak (SSO / IAM)](#keycloak-sso--iam)
-    - [Spark Connect & Web UI](#spark-connect--web-ui)
+    - [Spark Lakehouse (Connect + Master/Worker)](#spark-lakehouse-connect--masterworker)
     - [Redis (Cache & Queues)](#redis-cache--queues)
     - [Private Docker Registry](#private-docker-registry)
     - [PostgreSQL with pgvector](#postgresql-with-pgvector)
@@ -36,7 +36,6 @@ This stack provides all local backing services required for development and test
     - [MSSQL (Azure SQL Edge)](#mssql-azure-sql-edge)
     - [PrestoDB](#prestodb)
     - [Trino](#trino)
-    - [SQLite (In-Memory)](#sqlite-in-memory)
     - [Sybase ASE 16.0](#sybase-ase-160)
 - [Hermes Frontend GUI Connector Configuration](#hermes-frontend-gui-connector-configuration)
 - [Data Persistence & Volumes](#data-persistence--volumes)
@@ -78,7 +77,7 @@ This stack provides all local backing services required for development and test
 1. **Docker Desktop** (Engine 20.10+ and Docker Compose V2 plugin).
 2. **Apple Silicon (M1/M2/M3/M4) or Intel Mac / Linux** with at least 8 GB RAM allocated to Docker.
 3. **Ollama** installed on the host machine running at `localhost:11434` (if testing local LLMs via ngrok).
-4. Free local ports: `8080`, `15002`, `4040`, `6379`, `5001`, `5432`, `4041`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000` when connectors/ChromaDB are started).
+4. Free local ports: `8080`, `15002`, `7077`, `8085`, `4040`, `6379`, `5001`, `5432`, `4041`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000` when connectors/ChromaDB are started).
 
 ---
 
@@ -108,6 +107,12 @@ Sync the connector + Hermes plugin jars and the Spark image build inputs from th
 docker compose build spark-lakehouse
 ```
 See [`spark-jars/README.md`](spark-jars/README.md) for details.
+
+#### Step 0.4: Build Local Keycloak Image (First Time)
+`keycloak` uses the locally built `hermes-keycloak:local-arm64` image (from `../hermes-keycloak-strapi-spi`). Build it once before starting the core stack:
+```bash
+./hermes-service-updater.sh   # Select: 2) Keycloak -> 1) Update Keycloak
+```
 
 ---
 
@@ -284,43 +289,12 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 ### Core Services
 
 #### Keycloak (SSO / IAM)
-- **URL:** [http://localhost:8080](http://localhost:8080)
-- **Admin Credentials:** `admin` / `admin`
+- **URL:** [http://localhost:8080/keycloak](http://localhost:8080/keycloak)
+- **Admin Credentials:** `KEYCLOAK_ADMIN` / `KEYCLOAK_ADMIN_PASSWORD` from `.env` (example: `admin` / `admin`)
 - **Image:** `hermes-keycloak:local-arm64` *(built locally from `../hermes-keycloak-strapi-spi` — no registry push required)*
 - **Purpose:** Manages authentication, user federation, enterprise realms, and OAuth2/OIDC clients for Hermes CMS.
 - **Data Persistence:** `./keycloak-data`
-- **Quick Update (Recommended):** Run `./hermes-service-updater.sh` and select **`2) Keycloak`** ➔ **`1) Update Keycloak`**.
-- **Build / Update Locally (Manual Steps — Apple Silicon `linux/arm64`):**
-  ```bash
-  # 1. Pull latest changes and build both provider jars (SPI + login theme)
-  cd ../hermes-keycloak-strapi-spi
-  git pull
-  mvn -q clean package -DskipTests
-
-  THEME_STAGE=$(mktemp -d)
-  mkdir -p "$THEME_STAGE/theme" "$THEME_STAGE/META-INF"
-  cp -R login-theme/themes/. "$THEME_STAGE/theme/"
-  cp login-theme/META-INF/keycloak-themes.json "$THEME_STAGE/META-INF/"
-  find "$THEME_STAGE" -name ".DS_Store" -delete
-  (cd "$THEME_STAGE" && jar --create --file "$THEME_STAGE/nexaris-login-theme.jar" META-INF theme)
-  mv "$THEME_STAGE/nexaris-login-theme.jar" login-theme/nexaris-login-theme.jar
-  rm -rf "$THEME_STAGE"
-
-  # 2. Build the local arm64 image
-  DOCKER_BUILDKIT=1 docker buildx build \
-    --platform linux/arm64 \
-    --tag hermes-keycloak:local-arm64 \
-    --load \
-    .
-
-  # 3. (Optional) Discard compiled jar diffs in git
-  git checkout -- .
-
-  # 4. Recreate only the keycloak container (preserves ./keycloak-data)
-  cd ../docker-utils
-  docker compose up -d --force-recreate keycloak
-  docker image prune -f
-  ```
+- **Build / Update:** Run `./hermes-service-updater.sh` and select **`2) Keycloak`** ➔ **`1) Update Keycloak`** (pulls SPI & theme changes, packages both jars, rebuilds `hermes-keycloak:local-arm64`, recreates the container, and cleans old images).
 
 #### Spark Lakehouse (Connect + Master/Worker)
 - **Spark Connect Endpoint:** `sc://localhost:15002`
@@ -418,12 +392,6 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 - **Catalog:** `system` (or `tpch`, `tpcds`, `memory`)
 - **Purpose:** Fast, distributed SQL query engine for big data and lakehouses.
 - **Storage:** Ephemeral in-container storage (no host bind mount needed).
-
-#### SQLite (In-Memory)
-- **Mode:** In-Memory (`:memory:`)
-- **Host / Port:** `localhost` / `0`
-- **Database Name:** `main`
-- **Purpose:** Zero-container, zero-file lightweight testing for Hermes Data Catalog.
 
 #### Sybase ASE 16.0
 - **Container Port:** `5000` ➔ **Host Port:** `5002` *(ports 5000 and 5001 are reserved for macOS AirPlay and Docker Registry)*

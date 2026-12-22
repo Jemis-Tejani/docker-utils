@@ -28,15 +28,13 @@ exporters:
       authenticator: basic_auth/openobserve
 
 extensions:
-  health_check:
-    endpoint: 0.0.0.0:13133
   basic_auth/openobserve:
     client_auth:
       username: ${env:ZO_ROOT_USER_EMAIL}
       password: ${env:ZO_ROOT_USER_PASSWORD}
 
 service:
-  extensions: [health_check, basic_auth/openobserve]
+  extensions: [basic_auth/openobserve]
   telemetry:
     logs:
       level: info
