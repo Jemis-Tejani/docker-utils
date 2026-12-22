@@ -101,8 +101,13 @@ cp spark-conf/spark-defaults.local.conf.example spark-conf/spark-defaults.local.
 ```
 > **Important:** Without `spark-defaults.local.conf`, the Spark Lakehouse container will boot, but **CatalogRegister and Keycloak catalog authentication will fail**. Fill in `spark.nexaris.keycloak.token.url`, `client.id`, and `client.secret` from CMS App Config.
 
-#### Step 0.3: Ensure Spark Jars are Present
-Verify required jars exist in `spark-jars/` (see [`spark-jars/README.md`](spark-jars/README.md) for instructions to build or copy jars from `spark-cluster`).
+#### Step 0.3: Sync Spark with `spark-cluster`
+Sync the connector + Hermes plugin jars and the Spark image build inputs from the sibling `spark-cluster` repo (needs JDK 21, Maven, curl), then build the image:
+```bash
+./scripts/sync-spark-jars.sh
+docker compose build spark-lakehouse
+```
+See [`spark-jars/README.md`](spark-jars/README.md) for details.
 
 ---
 
@@ -246,8 +251,8 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 ./mlflow.sh
 ```
 
-- **Prerequisites:** Uses `../hermes-ai-studio-service/.venv` and requires Keycloak to be reachable at `http://127.0.0.1:8080/keycloak` (`default_gmail_5` realm).
-- **Local Storage & Seeding:** Stores `mlflow.db`, `auth.db`, and `mlruns/` in `../mlflow_data/` and seeds Hermes service accounts into `auth.db` on startup.
+- **Prerequisites:** Reads `HERMES_ROOT` and `MLFLOW_*` settings from `.env`, uses `${HERMES_ROOT}/hermes-ai-studio-service/.venv`, and requires Keycloak to be reachable at `MLFLOW_KEYCLOAK_URL`.
+- **Local Storage & Seeding:** Stores `mlflow.db`, `auth.db`, and `mlruns/` in `${HERMES_ROOT}/mlflow_data/` and seeds Hermes service accounts into `auth.db` on startup.
 - **Process Management:** Checks port `9005` for conflicts before launch, installs `mlflow-oidc-auth==7.3.5` if missing, and shuts down cleanly on `Ctrl+C`.
 
 ---
@@ -257,7 +262,7 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 | Service | Container Name | Profile | Image | Host Port | In-Container Port | Volume / Data Dir | Description |
 |---|---|---|---|---|---|---|---|
 | **keycloak** | `local-keycloak-sso` | *(default)* | `hermes-keycloak:local-arm64` | `8080` | `8080` | `./keycloak-data` | Identity & Access Management (SSO) |
-| **spark-lakehouse** | `local-spark-lakehouse` | *(default)* | `apache/spark:4.0.0` | `15002`, `7077`, `8085`, `4040` | `15002`, `7077`, `8080`, `4040` | `./spark-data`, `./spark-conf`, `./spark-jars` | Hermes Spark Connect + Master/Worker (replaces old lite `local-spark`) |
+| **spark-lakehouse** | `local-spark-lakehouse` | *(default)* | `hermes-spark-lakehouse:local` (local build: spark-cluster's Spark + JDK 21) | `15002`, `7077`, `8085`, `4040` | `15002`, `7077`, `8080`, `4040` | `./spark-data`, `./spark-conf`, `./spark-jars` | Spark Connect + Master/Worker (same Spark/jars as spark-cluster; laptop memory caps) |
 | **redis** | `local-redis-cache` | *(default)* | `redis:8.8.0` | `6379` | `6379` | `./redis-data` | In-memory key-value store with AOF |
 | **registry** | `local-docker-registry` | *(default)* | `registry:2` | `5001` | `5000` | `./registry-data` | Local private Docker V2 image registry |
 | **pgvector** | `local-postgres-vector` | *(default)* | `pgvector/pgvector:pg16` | `5432` | `5432` | `./postgres-data`, `./init-scripts/postgres` | PostgreSQL 16 + pgvector + pg_stat_statements |
@@ -321,6 +326,9 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 - **Spark Connect Endpoint:** `sc://localhost:15002`
 - **Spark Master UI:** [http://localhost:8085](http://localhost:8085)
 - **Spark App UI:** [http://localhost:4040](http://localhost:4040)
+- **Image:** `hermes-spark-lakehouse:local` ([Dockerfile](docker/spark-lakehouse/Dockerfile)) — the Spark version, CVE-patched Spark jars and JDK 21 of `spark-cluster`, without its Python/Torch/OCR/OTel stack.
+- **Sync:** `./scripts/sync-spark-jars.sh` then `docker compose up -d --build spark-lakehouse` (see [`spark-jars/README.md`](spark-jars/README.md)).
+- **Resources:** laptop-only caps in compose (`SPARK_*` ≈ 512m, `mem_limit` 1792m) — **not** production chart sizes. The container refuses to start if the JVM heaps exceed 80% of `mem_limit`.
 - **Purpose:** Local Hermes Spark for SQL Editor / Connect (`SparkSession.builder.remote("sc://localhost:15002").getOrCreate()`), with Iceberg/Delta jars and CatalogRegister.
 - **Start/Stop:** Docker Desktop, or `docker compose up -d spark-lakehouse` / `docker compose stop spark-lakehouse`
 - **Data Persistence:** `./spark-data`, config in `./spark-conf`, jars in `./spark-jars`.

@@ -29,10 +29,12 @@ services:
     logging: *default-logging
 
   spark-lakehouse:
-    image: apache/spark:4.0.0
+    # Local image with the same Spark distribution + JDK as spark-cluster (docker/spark-lakehouse/Dockerfile).
+    # Its build inputs and ./spark-jars are both filled by ./scripts/sync-spark-jars.sh.
+    build: docker/spark-lakehouse
+    image: hermes-spark-lakehouse:local
     container_name: local-spark-lakehouse
     hostname: spark-lakehouse
-    user: root
     restart: unless-stopped
     ports:
       - "15002:15002"
@@ -43,23 +45,19 @@ services:
       SPARK_MASTER_HOST: 0.0.0.0
       SPARK_LOCAL_IP: 0.0.0.0
       SPARK_LOCAL_HOSTNAME: spark-lakehouse
-      # Local-dev caps (does not affect production spark-cluster image/charts).
-      # Concurrent JVM heaps = daemon×2 + driver + executor must stay under ~80% of mem_limit.
-      # Spark 4 requires executor memory >= ~450m → use 512m. Tuned for Hermes SQL Editor / Connect.
-      SPARK_DRIVER_MEMORY: 512m
-      SPARK_WORKER_CORES: "1"
-      SPARK_WORKER_MEMORY: 512m
+      # Laptop caps only (not production chart sizes); the single source for Spark memory/cores.
+      # JVM heaps = daemon×2 (master, worker) + driver + executor must stay <= 80% of mem_limit
+      # (192×2 + 512 + 512 = 1408m of 1792m); spark-entrypoint.sh refuses to start otherwise.
+      # Spark 4 needs executor memory >= ~450m. The worker offers exactly one executor's cores/memory.
       SPARK_DAEMON_MEMORY: 192m
+      SPARK_DRIVER_MEMORY: 512m
       SPARK_EXECUTOR_MEMORY: 512m
       SPARK_EXECUTOR_CORES: "1"
     extra_hosts:
       - "spark-lakehouse:127.0.0.1"
       - "host.docker.internal:host-gateway"
-    # 1792m ≈ heap sum (192+192+512+512=1408) + ~25% JVM/native headroom (was 2560m Xmx vs 2048m → OOM risk)
     mem_limit: 1792m
     cpus: 1.5
-
-
     volumes:
       - ./spark-data:/app/spark-iidrak
       # Base + optional gitignored local overlay (Keycloak secrets) merged by entrypoint

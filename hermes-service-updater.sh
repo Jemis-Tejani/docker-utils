@@ -11,8 +11,14 @@ readonly PLATFORM="linux/arm64"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly UTILS_COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 
-OMD_REPO="${OMD_REPO:-$(cd "$SCRIPT_DIR/../hermes-openmetadata" 2>/dev/null && pwd || true)}"
-KEYCLOAK_REPO="${KEYCLOAK_REPO:-$(cd "$SCRIPT_DIR/../hermes-keycloak-strapi-spi" 2>/dev/null && pwd || true)}"
+# shellcheck source=scripts/load-env.sh
+source "$SCRIPT_DIR/scripts/load-env.sh"
+load_env "$SCRIPT_DIR/.env"
+require_env HERMES_ROOT
+
+HERMES_ROOT="${HERMES_ROOT%/}"
+OMD_REPO="${HERMES_ROOT}/hermes-openmetadata"
+KEYCLOAK_REPO="${HERMES_ROOT}/hermes-keycloak-strapi-spi"
 
 # ------------------------------------------------------------------------------
 # Logging & Validation Helpers
@@ -87,8 +93,8 @@ clean_old_images() {
 # OpenMetadata Operations
 # ------------------------------------------------------------------------------
 load_omd_config() {
-  if [[ -z "$OMD_REPO" || ! -f "$OMD_REPO/docker/hermes/docker-compose.yml" ]]; then
-    die "hermes-openmetadata repo not found at '$SCRIPT_DIR/../hermes-openmetadata'. Set OMD_REPO=/path/to/hermes-openmetadata."
+  if [[ ! -f "$OMD_REPO/docker/hermes/docker-compose.yml" ]]; then
+    die "hermes-openmetadata repo not found at '${OMD_REPO}'. Check HERMES_ROOT in .env."
   fi
 
   OMD_COMPOSE_FILE="$OMD_REPO/docker/hermes/docker-compose.yml"
@@ -129,8 +135,8 @@ omd_build_ingestion() {
 # Keycloak Operations
 # ------------------------------------------------------------------------------
 load_keycloak_config() {
-  if [[ -z "$KEYCLOAK_REPO" || ! -f "$KEYCLOAK_REPO/Dockerfile" ]]; then
-    die "hermes-keycloak-strapi-spi repo not found at '$SCRIPT_DIR/../hermes-keycloak-strapi-spi'. Set KEYCLOAK_REPO=/path/to/hermes-keycloak-strapi-spi."
+  if [[ ! -f "$KEYCLOAK_REPO/Dockerfile" ]]; then
+    die "hermes-keycloak-strapi-spi repo not found at '${KEYCLOAK_REPO}'. Check HERMES_ROOT in .env."
   fi
 
   KEYCLOAK_IMG="$(docker compose -f "$UTILS_COMPOSE_FILE" config --images 2>/dev/null | grep -E 'hermes-keycloak:' | head -n1 || echo "hermes-keycloak:local-arm64")"

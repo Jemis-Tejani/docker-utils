@@ -10,17 +10,22 @@
 
 set -eo pipefail
 
-# 1. Dynamic Path Resolution
+# 1. Load .env (Single Source of Truth)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -d "$SCRIPT_DIR/hermes-ai-studio-service" ]; then
-    HERMES_ROOT="$SCRIPT_DIR"
-elif [ -d "$SCRIPT_DIR/../hermes-ai-studio-service" ]; then
-    HERMES_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-else
-    HERMES_ROOT="/Users/jemishtejani/Downloads/DPH/Hermes"
-fi
+# Helper log functions
+log_info()  { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+log_warn()  { echo -e "\033[1;33m[WARN]\033[0m $*"; }
+log_error() { echo -e "\033[1;31m[ERROR]\033[0m $*"; }
+log_ok()    { echo -e "\033[1;32m[OK]\033[0m $*"; }
 
+# shellcheck source=scripts/load-env.sh
+. "${SCRIPT_DIR}/scripts/load-env.sh"
+load_env "${SCRIPT_DIR}/.env"
+require_env HERMES_ROOT MLFLOW_KEYCLOAK_URL MLFLOW_KEYCLOAK_REALM \
+            MLFLOW_OIDC_CLIENT_ID MLFLOW_OIDC_CLIENT_SECRET MLFLOW_SECRET_KEY
+
+HERMES_ROOT="${HERMES_ROOT%/}"
 AI_STUDIO_DIR="${HERMES_ROOT}/hermes-ai-studio-service"
 VENV_DIR="${AI_STUDIO_DIR}/.venv"
 MLFLOW_DATA_DIR="${HERMES_ROOT}/mlflow_data"
@@ -30,16 +35,8 @@ AUTH_DB="${MLFLOW_DATA_DIR}/auth.db"
 
 HOST="0.0.0.0"
 PORT="9005"
-KEYCLOAK_URL="http://127.0.0.1:8080/keycloak"
-KEYCLOAK_REALM="default_gmail_5"
-OIDC_REALM_URL="${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/.well-known/openid-configuration"
+OIDC_REALM_URL="${MLFLOW_KEYCLOAK_URL}/realms/${MLFLOW_KEYCLOAK_REALM}/.well-known/openid-configuration"
 OIDC_PLUGIN_VERSION="7.3.5"
-
-# Helper log functions
-log_info()  { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-log_warn()  { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-log_error() { echo -e "\033[1;31m[ERROR]\033[0m $*"; }
-log_ok()    { echo -e "\033[1;32m[OK]\033[0m $*"; }
 
 # 2. Check if port 9005 is already in use
 EXISTING_PID=$(lsof -ti :"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
@@ -88,11 +85,11 @@ fi
 export PYTHONWARNINGS="ignore::DeprecationWarning:starlette,ignore::DeprecationWarning:authlib"
 export MLFLOW_DISABLE_AGENT_HINT=1
 export OIDC_DISCOVERY_URL="$OIDC_REALM_URL"
-export OIDC_CLIENT_ID="service-mlflow"
-export OIDC_CLIENT_SECRET="4TIMN9qJxUhN4uM79sOtbzI3XvRwIZdt"
+export OIDC_CLIENT_ID="$MLFLOW_OIDC_CLIENT_ID"
+export OIDC_CLIENT_SECRET="$MLFLOW_OIDC_CLIENT_SECRET"
 export OIDC_REDIRECT_URI="http://127.0.0.1:${PORT}/callback"
 export OIDC_SCOPE="openid profile email"
-export SECRET_KEY="hermes-mlflow-secure-session-key-32-chars"
+export SECRET_KEY="$MLFLOW_SECRET_KEY"
 export OIDC_USERS_DB_URI="sqlite:///${AUTH_DB}"
 export OIDC_ADMIN_GROUP_NAME="admin"
 export OIDC_GROUP_NAME="authenticated,admin"
