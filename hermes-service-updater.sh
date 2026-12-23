@@ -7,6 +7,7 @@ set -euo pipefail
 # for OpenMetadata and Keycloak using tags from docker-compose.yml.
 # ==============================================================================
 
+# Intentional: this repo targets macOS (Apple Silicon / linux/arm64) local dev only.
 readonly PLATFORM="linux/arm64"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly UTILS_COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
@@ -59,6 +60,7 @@ prune_docker_cache() {
   log_step "🧹 Removing dangling (<none>) image layers..."
   docker image prune -f
 
+  # Intentional: full build cache purge prioritizes saving Mac SSD storage over faster rebuilds.
   log_step "🧹 Purging all Docker build cache..."
   docker builder prune -a -f
 }
@@ -167,6 +169,7 @@ keycloak_update() {
   log_step "🔨 Building Keycloak image ($KEYCLOAK_IMG)..."
   buildx_arm64 "$KEYCLOAK_REPO/Dockerfile" "$KEYCLOAK_IMG" "$KEYCLOAK_REPO"
 
+  # Intentional: discard generated build artifacts (e.g. nexaris-login-theme.jar) so dirty diffs are not pushed.
   log_step "🧹 Cleaning build artifacts from git working tree..."
   git -C "$KEYCLOAK_REPO" checkout -- .
 

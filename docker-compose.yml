@@ -1,6 +1,8 @@
 # ==============================================================================
-# Docker Utils - Local Development Environment
-# Optimized for low RAM, CPU, and storage overhead on Mac (Apple Silicon)
+# Docker Utils - Local Development Environment (macOS Apple Silicon Only)
+# Optimized for low RAM, CPU, and storage overhead on Mac (Apple Silicon).
+# Intentional: `:latest` tags are kept on selected local services to stay current;
+# macOS-only settings (arm64 image, /var/folders mount) are by design (see AGENTS.md).
 # ==============================================================================
 
 x-logging: &default-logging
@@ -64,7 +66,7 @@ services:
       - ./spark-conf:/opt/hermes-spark-conf:ro
       - ./spark-jars:/opt/spark/hermes-jars:ro
       - ./spark-entrypoint.sh:/entrypoint.sh:ro
-      # macOS-only: host temporary folder mount (comment out on Linux)
+      # Intentional (macOS-only repo): host temporary folder mount for local file exchanges
       - /var/folders:/var/folders
     command: /entrypoint.sh
     logging: *default-logging
@@ -181,6 +183,35 @@ services:
     mem_limit: 256m
     volumes:
       - ./chromadb-data:/data
+    logging: *default-logging
+
+  mlflow:
+    build: docker/mlflow
+    image: hermes-mlflow:local
+    container_name: local-mlflow-tracking
+    profiles: ["optional"]
+    ports:
+      - "9005:9005"
+    mem_limit: 640m
+    environment:
+      MLFLOW_KEYCLOAK_URL: ${MLFLOW_KEYCLOAK_URL:-http://localhost:8080/keycloak}
+      MLFLOW_KEYCLOAK_REALM: ${MLFLOW_KEYCLOAK_REALM:-default_gmail_5}
+      MLFLOW_OIDC_CLIENT_ID: ${MLFLOW_OIDC_CLIENT_ID:-service-mlflow}
+      MLFLOW_OIDC_CLIENT_SECRET: ${MLFLOW_OIDC_CLIENT_SECRET}
+      MLFLOW_OIDC_REDIRECT_URI: ${MLFLOW_OIDC_REDIRECT_URI:-http://localhost:9005/callback}
+      MLFLOW_SECRET_KEY: ${MLFLOW_SECRET_KEY}
+      # Disable background Huey job runner locally to keep RAM low
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+    volumes:
+      - ./mlflow-data:/data
+    depends_on:
+      - keycloak
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9005/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     logging: *default-logging
 
   # ==============================================================================

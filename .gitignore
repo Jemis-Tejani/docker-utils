@@ -8,6 +8,7 @@ mysql-data
 mongodb-data
 mssql-data
 openobserve-data
+mlflow-data
 .env
 .env.local
 ngrok-data/auth-config.yml

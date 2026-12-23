@@ -12,12 +12,11 @@ This stack provides all local backing services required for development and test
 - [Prerequisites](#prerequisites)
 - [Quick Start Guide](#quick-start-guide)
   - [1. Core Services (Default)](#1-core-services-default)
-  - [2. Optional Services (ChromaDB)](#2-optional-services-chromadb)
+  - [2. Optional Services (ChromaDB, MLflow)](#2-optional-services-chromadb-mlflow)
   - [3. Local Catalog Connectors](#3-local-catalog-connectors)
   - [4. Observability (OpenObserve + OTel Collector)](#4-observability-openobserve--otel-collector)
 - [Service Image Updater (`hermes-service-updater.sh`)](#service-image-updater-hermes-service-updatersh)
 - [Keycloak Local Setup (`keycloak-setup.sh`)](#keycloak-local-setup-keycloak-setupsh)
-- [Local MLflow Server (`mlflow.sh`)](#local-mlflow-server-mlflowsh)
 - [Services Matrix](#services-matrix)
 - [Service Details](#service-details)
   - [Core Services](#core-services)
@@ -30,6 +29,7 @@ This stack provides all local backing services required for development and test
     - [OpenObserve + OpenTelemetry Collector](#openobserve--opentelemetry-collector)
   - [Optional Services](#optional-services)
     - [ChromaDB (Vector Database)](#chromadb-vector-database)
+    - [MLflow (Experiment Tracking & OIDC)](#mlflow-experiment-tracking--oidc)
   - [Catalog Connectors](#catalog-connectors)
     - [MySQL 8.0](#mysql-80)
     - [MongoDB 7.0](#mongodb-70)
@@ -63,8 +63,8 @@ This stack provides all local backing services required for development and test
 │ • Keycloak (Port 8080)       ││ • ngrok (Port 4041)      ││ • MySQL (Port 3307)          │
 │ • Spark Connect (Port 15002) ││   └─► Ollama:11434       ││ • MongoDB (Port 27017)       │
 │ • Redis (Port 6379)          ││ • ChromaDB (Port 8000)   ││ • MSSQL (Port 1433)          │
-│ • Postgres+pgvector (5432)   ││   (Profile: "optional")  ││ • Presto (Port 8089)         │
-│ • Local Registry (Port 5001) ││                          ││ • Trino (Port 8082)          │
+│ • Postgres+pgvector (5432)   ││ • MLflow (Port 9005)     ││ • Presto (Port 8089)         │
+│ • Local Registry (Port 5001) ││   (Profile: "optional")  ││ • Trino (Port 8082)          │
 │ • OpenObserve (Port 5080)    ││                          ││ • Sybase (Port 5002)         │
 │ • OTel Collector (4317/4318) ││                          ││ • SQLite (In-Memory / Port 0)│
 └──────────────────────────────┘└──────────────────────────┘└──────────────────────────────┘
@@ -75,9 +75,11 @@ This stack provides all local backing services required for development and test
 ## Prerequisites
 
 1. **Docker Desktop** (Engine 20.10+ and Docker Compose V2 plugin).
-2. **Apple Silicon (M1/M2/M3/M4) or Intel Mac / Linux** with at least 8 GB RAM allocated to Docker.
+2. **macOS on Apple Silicon (M1/M2/M3/M4)** with at least 8 GB RAM allocated to Docker *(this repo intentionally targets macOS Apple Silicon only)*.
 3. **Ollama** installed on the host machine running at `localhost:11434` (if testing local LLMs via ngrok).
-4. Free local ports: `8080`, `15002`, `7077`, `8085`, `4040`, `6379`, `5001`, `5432`, `4041`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000` when connectors/ChromaDB are started).
+4. Free local ports: `8080`, `15002`, `7077`, `8085`, `4040`, `6379`, `5001`, `5432`, `4041`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000`, `9005` when connectors/ChromaDB/MLflow are started).
+
+> **Intentional Local-Dev Design Decisions:** This repository targets **macOS (Apple Silicon) only** (`linux/arm64` builds, `/var/folders` mount), uses `:latest` tags where desired to stay updated locally, purges Docker build cache (`docker builder prune -a -f`) in `hermes-service-updater.sh` to save Mac SSD space, and runs `git checkout -- .` after Keycloak builds to discard generated jar diffs. See [`AGENTS.md`](AGENTS.md).
 
 ---
 
@@ -137,23 +139,27 @@ docker logs -f local-spark-lakehouse
 docker compose down
 ```
 
-> **Note:** Catalog connectors and ChromaDB are configured under profiles and **will not** start with `docker compose up -d`, preserving your system's RAM and CPU.
+> **Note:** Catalog connectors, ChromaDB, and MLflow are configured under profiles and **will not** start with `docker compose up -d`, preserving your system's RAM and CPU.
 
 ---
 
-### 2. Optional Services (ChromaDB)
+### 2. Optional Services (ChromaDB, MLflow)
 
-ChromaDB is a local vector database used for AI Studio RAG (Retrieval-Augmented Generation) and semantic search:
+ChromaDB (vector database for AI Studio RAG) and MLflow (experiment tracking protected by Keycloak OIDC) are configured under the `optional` profile:
 
 ```bash
 # Start ChromaDB
 docker compose up -d chromadb
 
-# Check ChromaDB status
-docker compose ps chromadb
+# Start MLflow (builds local image on first run; requires Keycloak to be up)
+docker compose up -d --build mlflow
 
-# Stop ChromaDB
-docker compose stop chromadb
+# Check status / logs
+docker compose ps chromadb mlflow
+docker compose logs -f mlflow
+
+# Stop when not needed (frees RAM)
+docker compose stop chromadb mlflow
 ```
 
 ---
@@ -248,20 +254,6 @@ Run `./keycloak-setup.sh` after `local-keycloak-sso` is up to bootstrap or sync 
 
 ---
 
-## Local MLflow Server (`mlflow.sh`)
-
-Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protected by Keycloak OIDC (`mlflow-oidc-auth==7.3.5`):
-
-```bash
-./mlflow.sh
-```
-
-- **Prerequisites:** Reads `HERMES_ROOT` and `MLFLOW_*` settings from `.env`, uses `${HERMES_ROOT}/hermes-ai-studio-service/.venv`, and requires Keycloak to be reachable at `MLFLOW_KEYCLOAK_URL`.
-- **Local Storage & Seeding:** Stores `mlflow.db`, `auth.db`, and `mlruns/` in `${HERMES_ROOT}/mlflow_data/` and seeds Hermes service accounts into `auth.db` on startup.
-- **Process Management:** Checks port `9005` for conflicts before launch, installs `mlflow-oidc-auth==7.3.5` if missing, and shuts down cleanly on `Ctrl+C`.
-
----
-
 ## Services Matrix
 
 | Service | Container Name | Profile | Image | Host Port | In-Container Port | Volume / Data Dir | Description |
@@ -275,6 +267,7 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 | **openobserve** | `local-openobserve` | *(default)* | `public.ecr.aws/zinclabs/openobserve:latest` | `5080` | `5080` | `./openobserve-data` | Traces, logs, and metrics UI (ARM64) |
 | **otel-collector** | `local-otel-collector` | *(default)* | `otel/opentelemetry-collector-contrib:latest` | `4317`, `4318` | `4317`, `4318` | `./otel-collector/config.yaml` | OTLP receiver → OpenObserve |
 | **chromadb** | `local-chromadb-vectordb` | `optional` | `chromadb/chroma:1.5.3` | `8000` | `8000` | `./chromadb-data` | Local Vector Database for RAG & Embeddings |
+| **mlflow** | `local-mlflow-tracking` | `optional` | `hermes-mlflow:local` (local build: `mlflow==3.18.0` + `mlflow-oidc-auth==7.3.5`) | `9005` | `9005` | `./mlflow-data` | Experiment tracking server with Keycloak OIDC |
 | **mysql** | `local-mysql-connector` | `connectors` | `mysql:8.0` | `3307` | `3306` | `./mysql-data` | MySQL 8.0 Catalog Connector |
 | **mongodb** | `local-mongodb-connector` | `connectors` | `mongo:7.0` | `27017` | `27017` | `./mongodb-data` | MongoDB 7.0 Document Store Connector |
 | **mssql** | `local-mssql-connector` | `connectors` | `mcr.microsoft.com/azure-sql-edge:latest` | `1433` | `1433` | `./mssql-data` | MS SQL Server (Azure SQL Edge Developer) |
@@ -306,7 +299,7 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 - **Purpose:** Local Hermes Spark for SQL Editor / Connect (`SparkSession.builder.remote("sc://localhost:15002").getOrCreate()`), with Iceberg/Delta jars and CatalogRegister.
 - **Start/Stop:** Docker Desktop, or `docker compose up -d spark-lakehouse` / `docker compose stop spark-lakehouse`
 - **Data Persistence:** `./spark-data`, config in `./spark-conf`, jars in `./spark-jars`.
-  > **Note (Mac-Only Mount):** The volume mount `/var/folders:/var/folders` in `docker-compose.yml` is **macOS-specific** (mounts macOS host temporary directories for local file exchanges). If running on **Linux**, this mount is not needed and can be safely commented out or removed.
+  > **Note (macOS Mount):** `/var/folders:/var/folders` in `docker-compose.yml` mounts macOS host temporary directories (`$TMPDIR`) for local file exchanges.
 
 #### Redis (Cache & Queues)
 - **Endpoint:** `localhost:6379`
@@ -356,6 +349,14 @@ Run `./mlflow.sh` to start a local MLflow tracking server on port `9005` protect
 - **Profile:** `optional` (started via `docker compose up -d chromadb`)
 - **Purpose:** Document vector database for Hermes AI Studio RAG pipelines, semantic similarity search, and LLM Agent knowledge grounding.
 - **Data Persistence:** `./chromadb-data`
+
+#### MLflow (Experiment Tracking & OIDC)
+- **URL:** [http://localhost:9005](http://localhost:9005)
+- **Profile:** `optional` (started via `docker compose up -d mlflow`; rebuild with `docker compose up -d --build mlflow` when MLflow/plugin versions change)
+- **Image:** `hermes-mlflow:local` ([Dockerfile](docker/mlflow/Dockerfile)) — `python:3.12.3-slim-bookworm` with `mlflow==3.18.0` and `mlflow-oidc-auth==7.3.5`.
+- **Config:** Reads `MLFLOW_*` variables from `.env`; requires `keycloak` to be running.
+- **Startup Behavior:** Runs `mlflow db upgrade` and seeds Hermes service accounts (`service-account-service-mlflow`, `service-account-service-ai-studio`, `service-account-cms-service`) into `auth.db` automatically.
+- **Data Persistence:** `./mlflow-data` (`mlflow.db`, `auth.db`, `mlruns/`)
 
 ---
 
@@ -438,6 +439,7 @@ docker-utils/
 ├── ngrok-data/         # ngrok logs and session configs
 ├── openobserve-data/   # OpenObserve traces, logs, and metrics
 ├── chromadb-data/      # ChromaDB collections and vector indices
+├── mlflow-data/        # MLflow SQLite DBs (mlflow.db, auth.db) and mlruns/
 ├── mysql-data/         # MySQL InnoDB tablespaces
 ├── mongodb-data/       # MongoDB WiredTiger storage engine data
 └── mssql-data/         # MS SQL Server MDF/LDF database files
@@ -482,5 +484,3 @@ docker compose pull
    Verify you are using `host.docker.internal` rather than `localhost` in the Hermes GUI connector form.
 5. **Port conflict on port 5000 (macOS AirPlay / ControlCenter):**  
    On macOS, `ControlCenter` (AirPlay Receiver) listens on port `5000` by default, and local Registry uses port `5001`. Therefore, Sybase's internal port `5000` is mapped to host port **`5002`** (`5002:5000`) to prevent any port collisions.
-6. **Linux Setup & `/var/folders` mount:**  
-   The volume mount `/var/folders:/var/folders` under `spark-lakehouse` is specific to **macOS** temporary directories (`$TMPDIR`). On Linux hosts, this path does not exist. If you are on Linux, comment out or remove `- /var/folders:/var/folders` from `docker-compose.yml`.
