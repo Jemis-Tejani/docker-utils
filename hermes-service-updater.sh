@@ -73,7 +73,7 @@ clean_old_images() {
   log_step "🧹 Removing old images to free Mac storage..."
   while IFS= read -r img; do
     [[ -z "$img" ]] && continue
-    if ! grep -qx "$img" <<< "$keep_images"; then
+    if ! grep -Fxq "$img" <<< "$keep_images"; then
       log_info "Removing old image: $img"
       docker rmi "$img" || true
       removed=$((removed + 1))
@@ -156,15 +156,16 @@ keycloak_update() {
   (cd "$KEYCLOAK_REPO" && mvn -q clean package -DskipTests)
 
   log_step "🎨 Packaging nexaris-login-theme.jar..."
-  local theme_stage
-  theme_stage="$(mktemp -d)"
-  mkdir -p "$theme_stage/theme" "$theme_stage/META-INF"
-  cp -R "$KEYCLOAK_REPO/login-theme/themes/." "$theme_stage/theme/"
-  cp "$KEYCLOAK_REPO/login-theme/META-INF/keycloak-themes.json" "$theme_stage/META-INF/"
-  find "$theme_stage" -name ".DS_Store" -delete
-  (cd "$theme_stage" && jar --create --file "$theme_stage/nexaris-login-theme.jar" META-INF theme)
-  mv "$theme_stage/nexaris-login-theme.jar" "$KEYCLOAK_REPO/login-theme/nexaris-login-theme.jar"
-  rm -rf "$theme_stage"
+  (
+    theme_stage="$(mktemp -d)"
+    trap 'rm -rf "$theme_stage"' EXIT
+    mkdir -p "$theme_stage/theme" "$theme_stage/META-INF"
+    cp -R "$KEYCLOAK_REPO/login-theme/themes/." "$theme_stage/theme/"
+    cp "$KEYCLOAK_REPO/login-theme/META-INF/keycloak-themes.json" "$theme_stage/META-INF/"
+    find "$theme_stage" -name ".DS_Store" -delete
+    (cd "$theme_stage" && jar --create --file "$theme_stage/nexaris-login-theme.jar" META-INF theme)
+    mv "$theme_stage/nexaris-login-theme.jar" "$KEYCLOAK_REPO/login-theme/nexaris-login-theme.jar"
+  )
 
   log_step "🔨 Building Keycloak image ($KEYCLOAK_IMG)..."
   buildx_arm64 "$KEYCLOAK_REPO/Dockerfile" "$KEYCLOAK_IMG" "$KEYCLOAK_REPO"

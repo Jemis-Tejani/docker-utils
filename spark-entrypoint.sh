@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Entrypoint of the local spark-lakehouse container: Spark Master + Worker + Spark Connect (:15002) in one container.
 # Memory/cores come from docker-compose.yml (SPARK_DAEMON_MEMORY, SPARK_DRIVER_MEMORY, SPARK_EXECUTOR_MEMORY,
 # SPARK_EXECUTOR_CORES); Connect starts like spark-cluster bin/start-master.sh (same app name and plugin).
@@ -52,17 +52,60 @@ if [ "${limit}" != max ]; then
 fi
 echo "Spark memory: daemon=${SPARK_DAEMON_MEMORY} x2, driver=${SPARK_DRIVER_MEMORY}, executor=${SPARK_EXECUTOR_MEMORY} (heaps ${heap_mb}m)"
 
-# ---- Start ---------------------------------------------------------------------------------------------------------
+# ---- Start & Supervise ---------------------------------------------------------------------------------------------
+wait_for_port() {
+  local port="$1" label="$2" timeout="${3:-30}" i
+  for ((i = 0; i < timeout * 2; i++)); do
+    if (exec 3<>/dev/tcp/127.0.0.1/"${port}") 2>/dev/null; then
+      exec 3>&- 3<&-
+      return 0
+    fi
+    sleep 0.5
+  done
+  die "${label} did not become ready on port ${port} within ${timeout}s"
+}
+
+wait_for_worker() {
+  local timeout="${1:-30}" i resp
+  for ((i = 0; i < timeout * 2; i++)); do
+    pgrep -f 'org.apache.spark.deploy.worker.Worker' >/dev/null \
+      || die "Spark Worker exited unexpectedly during startup"
+    if exec 3<>/dev/tcp/127.0.0.1/8080 2>/dev/null; then
+      printf 'GET /json/ HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+      resp="$(cat <&3 || true)"
+      exec 3>&- 3<&-
+      if [[ "$resp" == *'"aliveworkers" : 1'* || "$resp" == *'"aliveworkers":1'* ]]; then
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  die "Spark Worker did not register with Master within ${timeout}s"
+}
+
+CONNECT_PID=""
+shutdown_spark() {
+  if [ -n "${CONNECT_PID}" ] && kill -0 "${CONNECT_PID}" 2>/dev/null; then
+    kill -TERM "${CONNECT_PID}" 2>/dev/null || true
+    wait "${CONNECT_PID}" 2>/dev/null || true
+  fi
+  stop-worker.sh >/dev/null 2>&1 || true
+  stop-master.sh >/dev/null 2>&1 || true
+}
+trap 'shutdown_spark; exit 0' TERM INT
+
 start-master.sh
-sleep 3
+wait_for_port 7077 "Spark Master" 30
+wait_for_port 8080 "Spark Master UI" 30
+
 # The worker offers exactly what the single Connect executor needs
 start-worker.sh --cores "${SPARK_EXECUTOR_CORES}" --memory "${SPARK_EXECUTOR_MEMORY}" "${MASTER_URL}"
-sleep 3
+wait_for_worker 30
 
-# Spark Connect in the foreground (signals reach its JVM directly). spark-submit sizes the Connect server like a daemon
-# (SPARK_DAEMON_MEMORY wins over --driver-memory), so drop the daemon value once the master and worker are up.
+# Spark Connect runs alongside a lightweight watchdog so Master/Worker crashes don't leave the container "Up" forever.
+# spark-submit sizes Connect like a daemon (SPARK_DAEMON_MEMORY wins over --driver-memory), so drop it first.
 unset SPARK_DAEMON_MEMORY
-exec spark-submit \
+spark-submit \
   --class org.apache.spark.sql.connect.service.SparkConnectServer \
   --name "Spark Connect server" \
   --master "${MASTER_URL}" \
@@ -70,4 +113,27 @@ exec spark-submit \
   --conf "spark.executor.memory=${SPARK_EXECUTOR_MEMORY}" \
   --conf "spark.executor.cores=${SPARK_EXECUTOR_CORES}" \
   --conf "spark.cores.max=${SPARK_EXECUTOR_CORES}" \
-  --conf spark.plugins.defaultList=com.dataphion.spark.policy.jdbc.JdbcDialectPlugin
+  --conf spark.plugins.defaultList=com.dataphion.spark.policy.jdbc.JdbcDialectPlugin &
+CONNECT_PID=$!
+
+while true; do
+  if ! kill -0 "${CONNECT_PID}" 2>/dev/null; then
+    rc=0
+    wait "${CONNECT_PID}" || rc=$?
+    echo "ERROR: Spark Connect server exited (code ${rc}); stopping Master and Worker." >&2
+    shutdown_spark
+    exit "${rc:-1}"
+  fi
+  if ! pgrep -f 'org.apache.spark.deploy.master.Master' >/dev/null; then
+    echo "ERROR: Spark Master process died unexpectedly; stopping container." >&2
+    shutdown_spark
+    exit 1
+  fi
+  if ! pgrep -f 'org.apache.spark.deploy.worker.Worker' >/dev/null; then
+    echo "ERROR: Spark Worker process died unexpectedly; stopping container." >&2
+    shutdown_spark
+    exit 1
+  fi
+  sleep 5 &
+  wait $! || true
+done
