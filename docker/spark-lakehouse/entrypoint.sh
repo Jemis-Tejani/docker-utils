@@ -4,8 +4,8 @@
 # SPARK_EXECUTOR_CORES); Connect starts like spark-cluster bin/start-master.sh (same app name and plugin).
 set -euo pipefail
 
-HERMES_JARS_DIR=/opt/spark/hermes-jars   # ./spark-jars
-HERMES_CONF_DIR=/opt/hermes-spark-conf   # ./spark-conf
+HERMES_JARS_DIR=/opt/spark/hermes-jars   # ./artifacts/spark-jars
+HERMES_CONF_DIR=/opt/hermes-spark-conf   # ./config/spark
 MASTER_URL=spark://127.0.0.1:7077
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -15,7 +15,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # sessions or queries fail later with far less obvious errors.
 for jar in iceberg-spark-runtime delta-spark user-access iidrak-de-dublication spark-catalog-register hermes-datalake; do
   compgen -G "${HERMES_JARS_DIR}/${jar}*.jar" > /dev/null \
-    || die "${jar}*.jar is missing in ./spark-jars - run ./scripts/sync-spark-jars.sh (see spark-jars/README.md)"
+    || die "${jar}*.jar is missing in ./artifacts/spark-jars - run ./scripts/sync-spark-jars.sh (see artifacts/spark-jars/README.md)"
 done
 # Linked into $SPARK_HOME/jars, where the production image has them. The links survive a container restart, so the
 # previous set is removed first: a jar dropped by a later sync must not stay on the classpath.
@@ -27,8 +27,8 @@ cp "${HERMES_CONF_DIR}/spark-defaults.conf" "${SPARK_HOME}/conf/spark-defaults.c
 if [ -f "${HERMES_CONF_DIR}/spark-defaults.local.conf" ]; then
   { echo; cat "${HERMES_CONF_DIR}/spark-defaults.local.conf"; } >> "${SPARK_HOME}/conf/spark-defaults.conf"
 else
-  echo "WARN: spark-conf/spark-defaults.local.conf not found - CatalogRegister Keycloak auth is unconfigured" \
-       "(cp spark-conf/spark-defaults.local.conf.example spark-conf/spark-defaults.local.conf)." >&2
+  echo "WARN: config/spark/spark-defaults.local.conf not found - CatalogRegister Keycloak auth is unconfigured" \
+       "(cp config/spark/spark-defaults.local.conf.example config/spark/spark-defaults.local.conf)." >&2
 fi
 
 mkdir -p /app/spark-iidrak/warehouse /app/spark-iidrak/spark-tmp /app/spark-iidrak/spark-events

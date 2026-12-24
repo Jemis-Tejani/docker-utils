@@ -1,6 +1,6 @@
 # Local-only Spark Lakehouse image: the same Spark distribution, JDK 21 and CVE-patched Spark jars as
 # spark-cluster/docker/Dockerfile, without the production extras (Python / Torch / OCR / OTel / Wolfi).
-# Connectors + Hermes plugins are mounted at runtime from ./spark-jars (linked by spark-entrypoint.sh).
+# Connectors + Hermes plugins are mounted at runtime from ./artifacts/spark-jars (linked by docker/spark-lakehouse/entrypoint.sh).
 #
 # Build context: this folder. ./scripts/sync-spark-jars.sh fills downloads/ with the Spark tarball of the version
 # spark-cluster pins and spark-cluster's scripts/patch_vulnerabilities.py (which stops the build on a version skew).
@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl python3 \
 RUN --mount=type=bind,source=downloads,target=/downloads \
     set -eu \
     && set -- /downloads/spark-*-bin-hadoop3.tgz \
-    && [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ERROR: expected exactly one spark-*-bin-hadoop3.tgz in downloads/ (run ./scripts/sync-spark-jars.sh)" >&2; exit 1; } \
+    && [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ERROR: expected exactly one spark-*-bin-hadoop3.tgz in downloads/ (run ./scripts/sync-spark-jars.sh --build)" >&2; exit 1; } \
     && mkdir -p /opt/spark \
     && tar -xzf "$1" -C /opt/spark --strip-components=1 \
     && python3 /downloads/patch_vulnerabilities.py /opt/spark/jars

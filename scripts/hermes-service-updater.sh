@@ -9,12 +9,12 @@ set -euo pipefail
 
 # Intentional: this repo targets macOS (Apple Silicon / linux/arm64) local dev only.
 readonly PLATFORM="linux/arm64"
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly UTILS_COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly UTILS_COMPOSE_FILE="$ROOT/docker-compose.yml"
 
 # shellcheck source=scripts/load-env.sh
-source "$SCRIPT_DIR/scripts/load-env.sh"
-load_env "$SCRIPT_DIR/.env"
+source "$ROOT/scripts/load-env.sh"
+load_env "$ROOT/.env"
 require_env HERMES_ROOT
 
 HERMES_ROOT="${HERMES_ROOT%/}"

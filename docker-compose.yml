@@ -16,40 +16,52 @@ services:
     image: hermes-keycloak:local-arm64
     container_name: local-keycloak-sso
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       KC_HTTP_ENABLED: "true"
       KC_HTTP_RELATIVE_PATH: "/keycloak"
-      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
-      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?KEYCLOAK_ADMIN is not set in .env (see .env.example)}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD is not set in .env (see .env.example)}
       # Tuned for local dev under 512m limit: Heap 256MB max, Metaspace 160MB max, Thread stack 512KB
       JAVA_OPTS_APPEND: "-Xms64m -Xmx256m -XX:MetaspaceSize=96m -XX:MaxMetaspaceSize=160m -Xss512k"
     mem_limit: 512m
     volumes:
-      - ./keycloak-data:/opt/keycloak/data
+      - ./data/keycloak:/opt/keycloak/data
     command: start --hostname-strict=false
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /keycloak/realms/master HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && head -n 1 <&3 | grep -q "200"',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
     logging: *default-logging
 
   spark-lakehouse:
     # Local image with the same Spark distribution + JDK as spark-cluster (docker/spark-lakehouse/Dockerfile).
-    # Its build inputs and ./spark-jars are both filled by ./scripts/sync-spark-jars.sh.
+    # Its build inputs and ./artifacts/spark-jars are both filled by ./scripts/sync-spark-jars.sh.
     build: docker/spark-lakehouse
     image: hermes-spark-lakehouse:local
     container_name: local-spark-lakehouse
     hostname: spark-lakehouse
-    restart: unless-stopped
+    restart: on-failure:3
     ports:
-      - "15002:15002"
-      - "7077:7077"
-      - "8085:8080"
-      - "4040:4040"
+      - "127.0.0.1:15002:15002"
+      - "127.0.0.1:7077:7077"
+      - "127.0.0.1:8085:8080"
+      - "127.0.0.1:4040:4040"
     environment:
       SPARK_MASTER_HOST: 0.0.0.0
       SPARK_LOCAL_IP: 0.0.0.0
       SPARK_LOCAL_HOSTNAME: spark-lakehouse
       # Laptop caps only (not production chart sizes); the single source for Spark memory/cores.
       # JVM heaps = daemon×2 (master, worker) + driver + executor must stay <= 80% of mem_limit
-      # (192×2 + 512 + 512 = 1408m of 1792m); spark-entrypoint.sh refuses to start otherwise.
+      # (192×2 + 512 + 512 = 1408m of 1792m); docker/spark-lakehouse/entrypoint.sh refuses to start otherwise.
       # Spark 4 needs executor memory >= ~450m. The worker offers exactly one executor's cores/memory.
       SPARK_DAEMON_MEMORY: 192m
       SPARK_DRIVER_MEMORY: 512m
@@ -61,24 +73,36 @@ services:
     mem_limit: 1792m
     cpus: 1.5
     volumes:
-      - ./spark-data:/app/spark-iidrak
+      - ./data/spark:/app/spark-iidrak
       # Base + optional gitignored local overlay (Keycloak secrets) merged by entrypoint
-      - ./spark-conf:/opt/hermes-spark-conf:ro
-      - ./spark-jars:/opt/spark/hermes-jars:ro
-      - ./spark-entrypoint.sh:/entrypoint.sh:ro
+      - ./config/spark:/opt/hermes-spark-conf:ro
+      - ./artifacts/spark-jars:/opt/spark/hermes-jars:ro
+      - ./docker/spark-lakehouse/entrypoint.sh:/entrypoint.sh:ro
       # Intentional (macOS-only repo): host temporary folder mount for local file exchanges
       - /var/folders:/var/folders
     command: /entrypoint.sh
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          'curl -fsS http://127.0.0.1:8080/json/ | grep -q "\"aliveworkers\" *: *1" && (exec 3<>/dev/tcp/127.0.0.1/15002)',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
     logging: *default-logging
 
   redis:
     image: redis:8.8.0
     container_name: local-redis-cache
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     mem_limit: 64m
     volumes:
-      - ./redis-data:/data
+      - ./data/redis:/data
     command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -92,27 +116,27 @@ services:
     image: registry:2
     container_name: local-docker-registry
     ports:
-      - "5001:5000"
+      - "127.0.0.1:5001:5000"
     mem_limit: 128m
     environment:
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
     volumes:
-      - ./registry-data:/var/lib/registry
+      - ./data/registry:/var/lib/registry
     logging: *default-logging
 
   pgvector:
     image: pgvector/pgvector:pg16
     container_name: local-postgres-vector
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     mem_limit: 256m
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is not set in .env (see .env.example)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env (see .env.example)}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is not set in .env (see .env.example)}
     volumes:
-      - ./postgres-data:/var/lib/postgresql/data
-      - ./init-scripts/postgres:/docker-entrypoint-initdb.d
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./config/postgres:/docker-entrypoint-initdb.d:ro
     command: >
       postgres
       -c shared_preload_libraries=pg_stat_statements
@@ -120,7 +144,7 @@ services:
       -c work_mem=4MB
       -c max_connections=50
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -130,14 +154,17 @@ services:
   ngrok:
     image: ngrok/ngrok:latest
     container_name: local-ngrok-tunnel
+    profiles: ["optional"]
     ports:
-      - "4041:4040"
+      - "127.0.0.1:4041:4040"
     mem_limit: 64m
     environment:
       NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN}
+      NGROK_CONFIG: ${NGROK_CONFIG:-/etc/ngrok/ngrok.yml}
     volumes:
-      - ./ngrok-data:/var/lib/ngrok
-    command: start --all --config=${NGROK_CONFIG:-/var/lib/ngrok/ngrok.yml}
+      - ./config/ngrok:/etc/ngrok:ro
+      - ./data/ngrok:/var/lib/ngrok
+    command: start --all
     extra_hosts:
       - "host.docker.internal:host-gateway"
     logging: *default-logging
@@ -146,29 +173,29 @@ services:
     image: public.ecr.aws/zinclabs/openobserve:latest
     container_name: local-openobserve
     ports:
-      - "5080:5080"
+      - "127.0.0.1:5080:5080"
     mem_limit: 512m
     environment:
-      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL}
-      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD}
+      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL:?ZO_ROOT_USER_EMAIL is not set in .env (see .env.example)}
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:?ZO_ROOT_USER_PASSWORD is not set in .env (see .env.example)}
       ZO_DATA_DIR: /data
       ZO_TELEMETRY: "false"
     volumes:
-      - ./openobserve-data:/data
+      - ./data/openobserve:/data
     logging: *default-logging
 
   otel-collector:
     image: otel/opentelemetry-collector-contrib:latest
     container_name: local-otel-collector
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
     mem_limit: 256m
     environment:
-      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL}
-      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD}
+      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL:?ZO_ROOT_USER_EMAIL is not set in .env (see .env.example)}
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:?ZO_ROOT_USER_PASSWORD is not set in .env (see .env.example)}
     volumes:
-      - ./otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ./config/otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     depends_on:
       - openobserve
@@ -179,10 +206,10 @@ services:
     container_name: local-chromadb-vectordb
     profiles: ["optional"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     mem_limit: 256m
     volumes:
-      - ./chromadb-data:/data
+      - ./data/chromadb:/data
     logging: *default-logging
 
   mlflow:
@@ -191,7 +218,7 @@ services:
     container_name: local-mlflow-tracking
     profiles: ["optional"]
     ports:
-      - "9005:9005"
+      - "127.0.0.1:9005:9005"
     mem_limit: 640m
     environment:
       MLFLOW_KEYCLOAK_URL: ${MLFLOW_KEYCLOAK_URL:-http://localhost:8080/keycloak}
@@ -203,9 +230,10 @@ services:
       # Disable background Huey job runner locally to keep RAM low
       MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
     volumes:
-      - ./mlflow-data:/data
+      - ./data/mlflow:/data
     depends_on:
-      - keycloak
+      keycloak:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:9005/health"]
       interval: 10s
@@ -225,14 +253,14 @@ services:
     container_name: local-mysql-connector
     profiles: ["connectors"]
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     mem_limit: 256m
     command: "--innodb_buffer_pool_size=64M --disable-log-bin"
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: ${MYSQL_DATABASE}
     volumes:
-      - ./mysql-data:/var/lib/mysql
+      - ./data/mysql:/var/lib/mysql
     logging: *default-logging
 
   mongodb:
@@ -240,7 +268,7 @@ services:
     container_name: local-mongodb-connector
     profiles: ["connectors"]
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     mem_limit: 256m
     command: "--wiredTigerCacheSizeGB=0.25"
     environment:
@@ -248,15 +276,18 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
       MONGO_INITDB_DATABASE: ${MONGO_INITDB_DATABASE}
     volumes:
-      - ./mongodb-data:/data/db
+      - ./data/mongodb:/data/db
     logging: *default-logging
 
   mssql:
+    # NOTE: Microsoft retired azure-sql-edge; kept for future low-RAM (512m) Apple Silicon use.
+    # If unavailable or outdated when needed, switch to mcr.microsoft.com/mssql/server:2022-latest
+    # with platform: linux/amd64, mem_limit: 2048m, and MSSQL_MEMORY_LIMIT_MB: "1536".
     image: mcr.microsoft.com/azure-sql-edge:latest
     container_name: local-mssql-connector
     profiles: ["connectors"]
     ports:
-      - "1433:1433"
+      - "127.0.0.1:1433:1433"
     mem_limit: 512m
     environment:
       ACCEPT_EULA: "Y"
@@ -264,7 +295,7 @@ services:
       MSSQL_PID: "Developer"
       MSSQL_MEMORY_LIMIT_MB: "384"
     volumes:
-      - ./mssql-data:/var/opt/mssql
+      - ./data/mssql:/var/opt/mssql
     logging: *default-logging
 
   presto:
@@ -272,7 +303,7 @@ services:
     container_name: local-presto-engine
     profiles: ["connectors"]
     ports:
-      - "8089:8080"
+      - "127.0.0.1:8089:8080"
     mem_limit: 512m
     logging: *default-logging
 
@@ -281,7 +312,7 @@ services:
     container_name: local-trino-engine
     profiles: ["connectors"]
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
     mem_limit: 512m
     logging: *default-logging
 
@@ -291,7 +322,7 @@ services:
     platform: linux/amd64
     profiles: ["connectors"]
     ports:
-      - "5002:5000"
+      - "127.0.0.1:5002:5000"
     mem_limit: 512m
     environment:
       SYBASE_USER: ${SYBASE_USER}

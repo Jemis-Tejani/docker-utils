@@ -5,15 +5,15 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 die() { echo "❌ Error: $*" >&2; exit 1; }
 for cmd in curl jq; do
   command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required but not found in PATH."
 done
 
 # shellcheck source=scripts/load-env.sh
-source "${SCRIPT_DIR}/scripts/load-env.sh"
-load_env "${SCRIPT_DIR}/.env"
+source "${ROOT}/scripts/load-env.sh"
+load_env "${ROOT}/.env"
 
 echo "---------- LOCAL KEYCLOAK SCRIPT EXECUTION ----------"
 

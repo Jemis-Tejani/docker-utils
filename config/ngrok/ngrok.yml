@@ -5,7 +5,7 @@ endpoints:
   - name: ollama
     # Default: ngrok automatically assigns a free/random URL for your account.
     # If you have a reserved custom/static domain, uncomment and specify it here
-    # (or create ngrok-data/ngrok.local.yml for local overrides):
+    # (or create config/ngrok/ngrok.local.yml for local overrides):
     # url: https://your-domain.ngrok-free.dev
     upstream:
       url: http://host.docker.internal:11434

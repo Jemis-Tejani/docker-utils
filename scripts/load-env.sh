@@ -3,8 +3,9 @@
 # without executing it, leaking unrelated compose vars, or overwriting CLI overrides.
 #
 # Usage:
-#   source "${SCRIPT_DIR}/scripts/load-env.sh"
-#   load_env "${SCRIPT_DIR}/.env"
+#   ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+#   source "${ROOT}/scripts/load-env.sh"
+#   load_env "${ROOT}/.env"
 #   require_env HERMES_ROOT
 
 load_env() {
