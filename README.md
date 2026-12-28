@@ -332,7 +332,7 @@ Run `./scripts/keycloak-setup.sh` after `local-keycloak-sso` is up to bootstrap 
 - **Purpose:** Local traces, logs, and metrics for Hermes CMS and other microservices. `ZO_TELEMETRY=false` disables OpenObserve's own phone-home telemetry. `ZO_DATA_DIR=/data`.
 - **Pipeline:** apps → collector (`4317` gRPC / `4318` HTTP) → `http://openobserve:5080/api/default` (Basic auth). Collector `depends_on` OpenObserve; OTLP export retries if OpenObserve is still booting.
 - **Data Persistence:** `./data/openobserve`
-- **Memory:** OpenObserve `512m`, collector `256m`.
+- **Memory:** OpenObserve `1024m`, collector `256m`.
 
 ---
 

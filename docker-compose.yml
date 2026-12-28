@@ -174,7 +174,7 @@ services:
     container_name: local-openobserve
     ports:
       - "127.0.0.1:5080:5080"
-    mem_limit: 512m
+    mem_limit: 1024m
     environment:
       ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL:?ZO_ROOT_USER_EMAIL is not set in .env (see .env.example)}
       ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:?ZO_ROOT_USER_PASSWORD is not set in .env (see .env.example)}
