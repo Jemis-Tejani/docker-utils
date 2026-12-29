@@ -15,6 +15,7 @@ This stack provides all local backing services required for development and test
   - [2. Optional Services (ChromaDB, MLflow, ngrok)](#2-optional-services-chromadb-mlflow-ngrok)
   - [3. Local Catalog Connectors](#3-local-catalog-connectors)
   - [4. Observability (OpenObserve + OTel Collector)](#4-observability-openobserve--otel-collector)
+  - [5. Policy Engine (OPAL + inline OPA)](#5-policy-engine-opal--inline-opa)
 - [Service Image Updater (`scripts/hermes-service-updater.sh`)](#service-image-updater-scriptshermes-service-updatersh)
 - [Keycloak Local Setup (`scripts/keycloak-setup.sh`)](#keycloak-local-setup-scriptskeycloak-setupsh)
 - [Services Matrix](#services-matrix)
@@ -77,7 +78,7 @@ This stack provides all local backing services required for development and test
 1. **Docker Desktop** (Engine 20.10+ and Docker Compose V2 plugin).
 2. **macOS on Apple Silicon (M1/M2/M3/M4)** with at least 8 GB RAM allocated to Docker *(this repo intentionally targets macOS Apple Silicon only)*.
 3. **Ollama** installed on the host machine running at `localhost:11434` (if testing local LLMs via ngrok).
-4. Free local ports: `8080`, `15002`, `7077`, `8085`, `4040`, `6379`, `5001`, `5432`, `5080`, `4317`, `4318` (plus `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000`, `9005`, `4041` when connectors/ChromaDB/MLflow/ngrok are started).
+4. Free local ports: `8080`, `15002`, `7077`, `8085`, `4040`, `6379`, `5001`, `5432`, `5080`, `4317`, `4318`, `4319` (plus `7002`, `8181` for the `policy` profile, and `3307`, `27017`, `1433`, `8089`, `8082`, `5002`, `8000`, `9005`, `4041` when connectors/ChromaDB/MLflow/ngrok are started).
 
 > **Intentional Local-Dev Design Decisions:** This repository targets **macOS (Apple Silicon) only** (`linux/arm64` builds, `/var/folders` mount), uses `:latest` tags where desired to stay updated locally, purges Docker build cache (`docker builder prune -a -f`) in `scripts/hermes-service-updater.sh` to save Mac SSD space, and runs `git checkout -- .` after Keycloak builds to discard generated jar diffs. See [`AGENTS.md`](AGENTS.md).
 
@@ -217,11 +218,46 @@ export OTEL_SERVICE_NAME=hermes-cms
 
 | Signal | Host endpoint | In-container endpoint |
 |---|---|---|
-| OTLP HTTP | `http://localhost:4318` | `http://otel-collector:4318` |
+| OTLP HTTP (telemetry + `audit`/`policy`) | `http://localhost:4318` | `http://otel-collector:4318` |
+| OTLP HTTP (`alerts` from OpenObserve) | `http://localhost:4319` | `http://otel-collector:4319` |
 | OTLP gRPC | `localhost:4317` | `otel-collector:4317` |
 | OpenObserve UI / API | `http://localhost:5080` | `http://openobserve:5080` |
 
-The collector exports to `http://openobserve:5080/api/default` with HTTP Basic auth (`ZO_ROOT_USER_EMAIL`:`ZO_ROOT_USER_PASSWORD`). Config: `config/otel-collector/config.yaml`. Data dir: `./data/openobserve` (gitignored).
+The collector routes records with resource attribute `hermes.stream=audit` or `hermes.stream=policy` into OpenObserve's `audit` and `policy` streams, alerts on port `4319` into `alerts`, and everything else into `default` using HTTP Basic auth (`ZO_ROOT_USER_EMAIL`:`ZO_ROOT_USER_PASSWORD`). Config: `config/otel-collector/config.yaml`. Data dir: `./data/openobserve` (gitignored).
+
+---
+
+### 5. Policy Engine (OPAL + inline OPA)
+
+OPAL + inline OPA run under the optional `policy` profile so daily dev stays lightweight (`0 MB` when stopped). It mirrors `one-click-application/helm-chart/iidrak-opal` using the same Rego policies and `KeycloakFetchProvider`.
+
+1. Add the Keycloak `service-opa-bundle` client secret to `.env`:
+   ```env
+   OPAL_KEYCLOAK_REALM=default_gmail_5
+   OPAL_KEYCLOAK_CLIENT_ID=service-opa-bundle
+   OPAL_KEYCLOAK_CLIENT_SECRET=<client-secret>
+   ```
+2. Quick toggle (updates gitignored `config/spark/spark-defaults.local.conf`, starts/stops OPAL+OPA, and recreates `spark-lakehouse` — keeps git clean):
+   ```bash
+   ./scripts/policy-mode.sh on      # Enable OPAL/OPA + spark.policy.validate=true
+   ./scripts/policy-mode.sh off     # Stop OPAL/OPA (~320 MB freed) + spark.policy.validate=false
+   ./scripts/policy-mode.sh status  # Check current state & policy_version
+   ```
+   Manual commands:
+   ```bash
+   # Start OPAL init + server (:7002) + client with inline OPA (:8181)
+   docker compose --profile policy up -d
+
+   # Reload after editing .rego files in ../one-click-application/helm-chart/iidrak-opal/policies/iidrak
+   docker compose --profile policy up -d --force-recreate opal-policy-init opal-server
+
+   # Stop to free RAM
+   docker compose --profile policy stop
+   ```
+3. Point local apps at it:
+   - **Hermes CMS App Config (`opal_config`)**: `server_url = http://127.0.0.1:7002`, `opa_client_url = http://127.0.0.1:8181`, `client_id = service-opa-bundle`, `client_secret = <secret>` (plus `CMS_API_URL=http://host.docker.internal:1337` in `hermes-cms/.env` for live `opal.refresh()` pushes).
+   - **AI Studio (`.env`)**: `OPA_URL=http://127.0.0.1:8181`
+   - **Spark**: managed automatically via `./scripts/policy-mode.sh on|off` in gitignored `config/spark/spark-defaults.local.conf` (committed `spark-defaults.conf` stays `false`).
 
 ---
 
@@ -267,7 +303,10 @@ Run `./scripts/keycloak-setup.sh` after `local-keycloak-sso` is up to bootstrap 
 | **pgvector** | `local-postgres-vector` | *(default)* | `pgvector/pgvector:pg16` | `5432` | `5432` | `./data/postgres`, `./config/postgres` | PostgreSQL 16 + pgvector + pg_stat_statements |
 | **ngrok** | `local-ngrok-tunnel` | `optional` | `ngrok/ngrok:latest` | `4041` | `4040` | `./config/ngrok`, `./data/ngrok` | Tunnels host Ollama (:11434) to public URL |
 | **openobserve** | `local-openobserve` | *(default)* | `public.ecr.aws/zinclabs/openobserve:latest` | `5080` | `5080` | `./data/openobserve` | Traces, logs, and metrics UI (ARM64) |
-| **otel-collector** | `local-otel-collector` | *(default)* | `otel/opentelemetry-collector-contrib:latest` | `4317`, `4318` | `4317`, `4318` | `./config/otel-collector/config.yaml` | OTLP receiver → OpenObserve |
+| **otel-collector** | `local-otel-collector` | *(default)* | `otel/opentelemetry-collector-contrib:latest` | `4317`, `4318`, `4319` | `4317`, `4318`, `4319` | `./config/otel-collector/config.yaml` | OTLP receiver → OpenObserve (`default`, `audit`, `policy`, `alerts`) |
+| **opal-policy-init** | `local-opal-policy-init` | `policy` | `permitio/opal-server:latest` | — | — | `opal-policy-repo`, `../one-click-application/.../policies/iidrak` | One-shot git repo init for OPAL Rego policies |
+| **opal-server** | `local-opal-server` | `policy` | `permitio/opal-server:latest` | `7002` | `7002` | `opal-policy-repo` | OPAL policy & data sync server |
+| **opal-client** | `local-opal-client` | `policy` | `permitio/opal-client:latest` | `8181` | `8181` | `../one-click-application/.../custom_fetchers` | OPAL client with inline OPA (`KeycloakFetchProvider`) |
 | **chromadb** | `local-chromadb-vectordb` | `optional` | `chromadb/chroma:1.5.3` | `8000` | `8000` | `./data/chromadb` | Local Vector Database for RAG & Embeddings |
 | **mlflow** | `local-mlflow-tracking` | `optional` | `hermes-mlflow:local` (local build: `mlflow==3.18.0` + `mlflow-oidc-auth==7.3.5`) | `9005` | `9005` | `./data/mlflow` | Experiment tracking server with Keycloak OIDC |
 | **mysql** | `local-mysql-connector` | `connectors` | `mysql:8.0` | `3307` | `3306` | `./data/mysql` | MySQL 8.0 Catalog Connector |
@@ -328,9 +367,9 @@ Run `./scripts/keycloak-setup.sh` after `local-keycloak-sso` is up to bootstrap 
 #### OpenObserve + OpenTelemetry Collector
 - **UI:** [http://localhost:5080](http://localhost:5080)
 - **Login:** `ZO_ROOT_USER_EMAIL` / `ZO_ROOT_USER_PASSWORD` in `.env` (example: `root@example.com` / `Complexpass#123`)
-- **OTLP from the host:** `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` (HTTP) or `http://localhost:4317` (gRPC)
-- **Purpose:** Local traces, logs, and metrics for Hermes CMS and other microservices. `ZO_TELEMETRY=false` disables OpenObserve's own phone-home telemetry. `ZO_DATA_DIR=/data`.
-- **Pipeline:** apps → collector (`4317` gRPC / `4318` HTTP) → `http://openobserve:5080/api/default` (Basic auth). Collector `depends_on` OpenObserve; OTLP export retries if OpenObserve is still booting.
+- **OTLP from the host:** `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` (HTTP) or `http://localhost:4317` (gRPC). OpenObserve alerts send to `http://otel-collector:4319/v1/logs`.
+- **Purpose:** Local traces, logs, metrics, audit trail (`audit`), policy decisions (`policy`), and alerts (`alerts`) for Hermes services. `ZO_TELEMETRY=false`, `ZO_COMPACT_DATA_RETENTION_DAYS=7`, `ZO_INGEST_ALLOWED_UPTO=168`, `ZO_AUTO_QUERY_ENABLED=true`, `ZO_MEM_TABLE_MAX_SIZE=256`.
+- **Pipeline:** apps → collector (`4317` gRPC / `4318` HTTP / `4319` alerts) → `http://openobserve:5080/api/default` with `stream-name` routing (`audit`, `policy`, `alerts`, or `default`). Config: `config/otel-collector/config.yaml`.
 - **Data Persistence:** `./data/openobserve`
 - **Memory:** OpenObserve `1024m`, collector `256m`.
 
@@ -488,3 +527,5 @@ docker compose pull
    Verify you are using `host.docker.internal` rather than `localhost` in the Hermes GUI connector form.
 5. **Port conflict on port 5000 (macOS AirPlay / ControlCenter):**  
    On macOS, `ControlCenter` (AirPlay Receiver) listens on port `5000` by default, and local Registry uses port `5001`. Therefore, Sybase's internal port `5000` is mapped to host port **`5002`** (`5002:5000`) to prevent any port collisions.
+6. **Keycloak `OOM: Metaspace`:** The image ships the OpenTelemetry Java agent + audit SPI, so `JAVA_OPTS_APPEND` uses `-XX:MetaspaceSize=128m -XX:MaxMetaspaceSize=256m` with `mem_limit: 640m`.
+7. **Spark `spark.policy.validate`:** Use `./scripts/policy-mode.sh on` or `./scripts/policy-mode.sh off` so OPAL/OPA and the gitignored `spark-defaults.local.conf` overlay always stay in sync (avoiding `Security engine unreachable` errors in SQL Editor).

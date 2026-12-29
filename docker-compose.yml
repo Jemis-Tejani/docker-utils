@@ -23,9 +23,9 @@ services:
       KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?KEYCLOAK_ADMIN is not set in .env (see .env.example)}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD is not set in .env (see .env.example)}
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
-      # Tuned for local dev under 512m limit: Heap 256MB max, Metaspace 160MB max, Thread stack 512KB
-      JAVA_OPTS_APPEND: "-Xms64m -Xmx256m -XX:MetaspaceSize=96m -XX:MaxMetaspaceSize=160m -Xss512k"
-    mem_limit: 512m
+      # Tuned for local dev with OTel Java agent + audit SPI (160m Metaspace OOM'd on login)
+      JAVA_OPTS_APPEND: "-Xms64m -Xmx256m -XX:MetaspaceSize=128m -XX:MaxMetaspaceSize=256m -Xss512k"
+    mem_limit: 640m
     volumes:
       - ./data/keycloak:/opt/keycloak/data
     command: start --hostname-strict=false
@@ -343,3 +343,105 @@ services:
       SYBASE_PASSWORD: ${SYBASE_PASSWORD}
       SYBASE_DB: ${SYBASE_DB}
     logging: *default-logging
+
+  # ==============================================================================
+  # Optional Policy Engine — OPAL Server + Client with inline OPA (Profile: "policy")
+  # Mirrors one-click-application/helm-chart/iidrak-opal without affecting default RAM.
+  # Start: docker compose --profile policy up -d
+  # Stop:  docker compose --profile policy stop
+  # Requires in .env: KEYCLOAK_REALM (optional, defaults to MLFLOW_KEYCLOAK_REALM or default_gmail_5)
+  #                   OPAL_KEYCLOAK_CLIENT_SECRET (secret for Keycloak client `service-opa-bundle`)
+  # ==============================================================================
+
+  opal-policy-init:
+    image: permitio/opal-server:latest
+    container_name: local-opal-policy-init
+    profiles: ["policy"]
+    restart: "no"
+    user: "0:0"
+    environment:
+      HOME: /tmp
+    volumes:
+      - opal-policy-repo:/var/lib/opal/repo
+      - ../one-click-application/helm-chart/iidrak-opal/policies/iidrak:/tmp/policies:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        git config --global init.defaultBranch master
+        git config --global user.email "bot@iidrak"
+        git config --global user.name "Iidrak Bot"
+        git config --global --add safe.directory /var/lib/opal/repo
+        rm -rf /var/lib/opal/repo/* /var/lib/opal/repo/.git
+        git init /var/lib/opal/repo
+        cp /tmp/policies/*.rego /var/lib/opal/repo/
+        cd /var/lib/opal/repo
+        git add .
+        git commit -m "Init policies"
+        chown -R 1000:1000 /var/lib/opal/repo
+    logging: *default-logging
+
+  opal-server:
+    image: permitio/opal-server:latest
+    container_name: local-opal-server
+    profiles: ["policy"]
+    ports:
+      - "127.0.0.1:7002:7002"
+    mem_limit: 256m
+    environment:
+      OPAL_POLICY_REPO_URL: /var/lib/opal/repo
+      OPAL_POLICY_REPO_MAIN_BRANCH: master
+      OPAL_AUTH_DISABLED: "true"
+      OPAL_DATA_CONFIG_SOURCES: '{"config":{"entries":[{"url":"http://host.docker.internal:1337/api/opa-bundle","topics":["policy_data"],"dst_path":"/iidrak/data_access","periodic_update_interval":300,"config":{"fetcher":"KeycloakFetchProvider","keycloak_url":"$${KEYCLOAK_BASE_URL}/realms/$${KEYCLOAK_REALM}/protocol/openid-connect/token","client_id":"$${KEYCLOAK_CLIENT_ID}","client_secret":"$${KEYCLOAK_CLIENT_SECRET}"}}]}}'
+      DD_TRACE_ENABLED: "false"
+    volumes:
+      - opal-policy-repo:/var/lib/opal/repo:ro
+    depends_on:
+      opal-policy-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7002/healthcheck', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+
+  opal-client:
+    image: permitio/opal-client:latest
+    container_name: local-opal-client
+    profiles: ["policy"]
+    ports:
+      - "127.0.0.1:8181:8181"
+    mem_limit: 256m
+    environment:
+      OPAL_SERVER_URL: "http://opal-server:7002"
+      OPAL_AUTH_DISABLED: "true"
+      OPAL_DATA_UPDATER_ENABLED: "true"
+      OPAL_INLINE_OPA_ENABLED: "true"
+      OPAL_INLINE_OPA_CONFIG: '{"addr":"0.0.0.0:8181"}'
+      OPAL_POLICY_STORE_LIVENESS_PROBE_INTERVAL_SECONDS: "300"
+      PYTHONPATH: /opal
+      OPAL_FETCH_PROVIDER_MODULES: "opal_common.fetcher.providers,custom_fetchers.keycloak_fetch_provider"
+      KEYCLOAK_BASE_URL: "http://keycloak:8080/keycloak"
+      KEYCLOAK_REALM: ${OPAL_KEYCLOAK_REALM:-${MLFLOW_KEYCLOAK_REALM:-default_gmail_5}}
+      KEYCLOAK_CLIENT_ID: ${OPAL_KEYCLOAK_CLIENT_ID:-service-opa-bundle}
+      KEYCLOAK_CLIENT_SECRET: ${OPAL_KEYCLOAK_CLIENT_SECRET:-}
+      DD_TRACE_ENABLED: "false"
+    volumes:
+      - ../one-click-application/helm-chart/iidrak-opal/custom_fetchers:/opal/custom_fetchers:ro
+    depends_on:
+      opal-server:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8181/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+volumes:
+  opal-policy-repo:
